@@ -13,12 +13,14 @@ import importlib.util
 import io
 import json
 import os
+import posixpath
 import plistlib
 import re
 import subprocess
 import sys
 import tempfile
 import time
+import types
 import unittest
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from unittest import mock
@@ -83,6 +85,15 @@ class InstallTestCase(unittest.TestCase):
         if wsl:
             # Model WSLENV's translated APPDATA, not the Windows host's spelling.
             os.environ["APPDATA"] = posix_fixture_path(self.appdata)
+            # Python 3.13's ntpath.isabs rejects slash-rooted paths. The target
+            # is WSL, so give only the loaded module POSIX path semantics.
+            target_os = types.SimpleNamespace(**vars(os))
+            target_os.path = types.SimpleNamespace(**vars(os.path))
+            target_os.path.isabs = lambda path: (posixpath.isabs(path) if self.m.IS_WSL
+                                                else os.path.isabs(path))
+            p = mock.patch.object(self.m, "os", target_os)
+            p.start()
+            self.addCleanup(p.stop)
         for name, value in (("IS_WSL", wsl), ("IS_WINDOWS", windows), ("IS_MAC", mac)):
             p = mock.patch.object(self.m, name, value)
             p.start()
