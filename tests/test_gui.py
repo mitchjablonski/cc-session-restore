@@ -4,6 +4,7 @@ import contextlib
 import http.client
 import json
 import queue
+import re
 import socket
 import threading
 import unittest
@@ -57,23 +58,38 @@ class GuiTests(unittest.TestCase):
         if not self.errors.empty():
             raise self.errors.get()
 
-    def request(self, path, method="GET", cookie=None, host=None, body=None):
+    def request(self, path, method="GET", cookie=None, host=None, body=None, token=True,
+                content_type="application/json"):
         headers = {}
         if cookie:
             headers["Cookie"] = cookie
         if host:
             headers["Host"] = host
-        conn = http.client.HTTPConnection("127.0.0.1", self.url.port, timeout=5)
-        try:
-            conn.request(method, path, body=body, headers=headers)
-            response = conn.getresponse()
-            return response.status, dict(response.getheaders()), response.read()
-        finally:
-            conn.close()
+        if token is True:
+            token = getattr(self, "token", None)
+        if token is not None:
+            headers["X-CCSR-Token"] = token
+        if method == "POST" and content_type is not None:
+            headers["Content-Type"] = content_type
+        data = (body or "").encode("utf-8")
+        headers.setdefault("Host", "127.0.0.1:{}".format(self.url.port))
+        headers["Content-Length"] = str(len(data))
+        # Send headers and body together. The early 403/409 response may close
+        # the socket before http.client's separate body write on Windows.
+        request = "{} {} HTTP/1.1\r\n{}\r\n\r\n".format(
+            method, path, "\r\n".join("{}: {}".format(k, v) for k, v in headers.items()))
+        with socket.create_connection(("127.0.0.1", self.url.port), timeout=5) as conn:
+            conn.sendall(request.encode("ascii") + data)
+            with http.client.HTTPResponse(conn) as response:
+                response.begin()
+                return response.status, dict(response.getheaders()), response.read()
 
     def authenticate(self):
-        status, headers, _ = self.request("/?" + self.url.query)
+        status, headers, page = self.request("/?" + self.url.query)
         self.assertEqual(status, 200)
+        match = re.search(rb'<meta name="ccsr-token" content="([^"]+)">', page)
+        self.assertIsNotNone(match)
+        self.token = match.group(1).decode("ascii")
         return headers["Set-Cookie"].split(";", 1)[0]
 
     def test_token_is_single_use_cookie_required_and_host_checked(self):
@@ -83,8 +99,13 @@ class GuiTests(unittest.TestCase):
         self.assertEqual(self.request("/api/sessions")[0], 403)
         self.assertEqual(self.request("/api/open", "POST", body="{}")[0], 403)
         self.assertEqual(self.request("/api/sessions", cookie="ccsr=wrong")[0], 403)
+        self.assertEqual(self.request("/api/sessions", cookie=cookie, token=None)[0], 403)
+        self.assertEqual(self.request("/api/sessions", cookie=cookie, token="wrong")[0], 403)
         self.assertEqual(self.request("/api/sessions", cookie=cookie, host="attacker.invalid")[0], 403)
         self.assertEqual(self.request("/api/open", "POST", cookie, "attacker.invalid", "{}")[0], 403)
+        self.assertEqual(self.request("/api/open", "POST", cookie, body="{}", token=None)[0], 403)
+        self.assertEqual(self.request("/api/open", "POST", cookie, body="{}",
+                                      content_type="text/plain")[0], 415)
         self.assertEqual(self.request("/api/sessions", cookie=cookie)[0], 200)
         self.assertEqual(self.request("/", cookie=cookie)[0], 200)
         self.launch.assert_not_called()

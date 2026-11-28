@@ -1,4 +1,5 @@
 """Launch command construction only: never open a terminal or run Claude."""
+import base64
 import os
 import shlex
 import unittest
@@ -46,20 +47,25 @@ class LaunchCommandTests(unittest.TestCase):
     def test_linux_terminals_preserve_arguments(self):
         s = self.session
         prefixes = {
-            "gnome-terminal": ["gnome-terminal", "--tab", "--title", s["title"], "--working-directory", s["cwd"], "--"],
+            "gnome-terminal": ["gnome-terminal", "--tab", "--title=" + s["title"], "--working-directory=" + s["cwd"], "--"],
             "konsole": ["konsole", "--new-tab", "--workdir", s["cwd"], "-e"],
-            "xfce4-terminal": ["xfce4-terminal", "--tab", "--title", s["title"], "--working-directory", s["cwd"], "-x"],
-            "kitty": ["kitty", "--directory", s["cwd"], "--title", s["title"]],
+            "xfce4-terminal": ["xfce4-terminal", "--tab", "--title=" + s["title"], "--working-directory=" + s["cwd"], "-x"],
+            "kitty": ["kitty", "--directory=" + s["cwd"], "--title=" + s["title"]],
             "wezterm": ["wezterm", "start", "--cwd", s["cwd"], "--"],
-            "alacritty": ["alacritty", "--working-directory", s["cwd"], "--title", s["title"], "-e"],
-            "x-terminal-emulator": ["x-terminal-emulator", "-e"],
+            "alacritty": ["alacritty", "--working-directory=" + s["cwd"], "--title=" + s["title"], "-e"],
+            "x-terminal-emulator": ["x-terminal-emulator", "-T", s["title"], "-e"],
             "xterm": ["xterm", "-T", s["title"], "-e"],
         }
         for terminal, prefix in prefixes.items():
             with self.subTest(terminal=terminal):
                 argv, kwargs = restore.launch_cmd(s, terminal)
                 self.assertEqual(argv[:-1], prefix + self.shell)
-                self.assert_inner(argv[-1])
+                if terminal == "konsole":
+                    parts = shlex.split(argv[-1])
+                    self.assertEqual(parts[:3], ["cd", s["cwd"], "&&"])
+                    self.assertEqual(parts[3:], [self.binary, "--resume", s["id"], "--model", "fake model"])
+                else:
+                    self.assert_inner(argv[-1])
                 self.assertEqual(kwargs, {"cwd": s["cwd"]})
 
     def test_wezterm_existing_pane(self):
@@ -103,21 +109,33 @@ class LaunchCommandTests(unittest.TestCase):
     def test_wsl_preserves_shell_after_terminal_separator_escape(self):
         argv, kwargs = restore.launch_cmd(self.session, "wsl")
         decoded = [arg.replace("\\;", ";") for arg in argv]
-        self.assertEqual(decoded[:-1], ["wt.exe", "-w", restore.WINDOW_NAME, "new-tab", "--title", self.session["title"], "wsl.exe", "-d", "Fake Distro 雪", "--cd", self.session["cwd"], "-e"] + self.shell)
+        self.assertEqual(decoded[:-1], ["wt.exe", "-w", restore.WINDOW_NAME, "new-tab", "--title", "Title 'quoted'; & % ^ 雪", "wsl.exe", "-d", "Fake Distro 雪", "--cd", self.session["cwd"], "-e"] + self.shell)
         self.assert_inner(decoded[-1])
         self.assertTrue(all(";" not in arg.replace("\\;", "") for arg in argv))
         self.assertEqual(kwargs, {})
 
     def test_native_windows_terminal_and_console_routes(self):
-        # Safe inputs here: cmd.exe escaping of untrusted executable paths is
-        # tracked separately by the native Windows launch issue.
-        with mock.patch.object(restore, "CLAUDE_BIN", "fake-claude"), mock.patch.object(restore, "CLAUDE_ARGS", "--verbose"), mock.patch.object(restore, "IS_WINDOWS", True):
-            command = ["cmd", "/k", "fake-claude", "--resume", self.session["id"], "--verbose"]
+        # A .ps1 bootstrap supports literal double quotes too. Native cmd shim
+        # execution and Windows argument parsing have dedicated integration tests.
+        binary = self.binary + ".ps1"
+        with mock.patch.object(restore, "CLAUDE_BIN", binary), mock.patch.object(restore, "windows_args", return_value=["--model", "fake model"]), mock.patch.object(restore.shutil, "which", return_value=None), mock.patch.object(restore, "IS_WINDOWS", True):
             argv, kwargs = restore.launch_cmd(self.session, "windows-console")
-            self.assertEqual(argv, command)
+            self.assertEqual(argv[:-1], ["powershell.exe", "-NoLogo", "-NoProfile", "-NoExit", "-EncodedCommand"])
+            console_script = base64.b64decode(argv[-1], validate=True).decode("utf-16-le")
+            # Hostile values must survive intact inside UTF-8 literals, and
+            # never appear as executable PowerShell source.
+            for value in (binary, "fake model"):
+                self.assertIn(base64.b64encode(value.encode("utf-8")).decode("ascii"), console_script)
+                self.assertNotIn(value, console_script)
+            self.assertIn("'--resume' '" + self.session["id"] + "' '--model'", console_script)
             self.assertEqual(kwargs, {"cwd": self.session["cwd"], "creationflags": 0x10, "console": True})
             argv, kwargs = restore.launch_cmd(self.session, "windows-terminal")
-            self.assertEqual(argv, ["wt.exe", "-w", restore.WINDOW_NAME, "new-tab", "--title", self.session["title"].replace(";", "\\;"), "-d", self.session["cwd"].replace(";", "\\;")] + command)
+            self.assertEqual(argv[:-1], ["wt.exe", "-w", restore.WINDOW_NAME, "new-tab", "--title", "Title 'quoted'\\; & % ^ 雪", "powershell.exe", "-NoLogo", "-NoProfile", "-NoExit", "-EncodedCommand"])
+            terminal_script = base64.b64decode(argv[-1], validate=True).decode("utf-16-le")
+            self.assertTrue(terminal_script.startswith("Set-Location -LiteralPath "))
+            self.assertTrue(terminal_script.endswith(";" + console_script))
+            self.assertIn(base64.b64encode(self.session["cwd"].encode("utf-8")).decode("ascii"), terminal_script)
+            self.assertNotIn(self.session["cwd"], terminal_script)
             self.assertEqual(kwargs, {})
 
     def test_dry_run_never_spawns_or_checks_installed_terminal(self):

@@ -1,4 +1,5 @@
 """Exercise the actual CLI with fake data and command printing only."""
+import base64
 import json
 import os
 from pathlib import Path
@@ -6,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import re
 
 from fixtures import Fixture, ROOT
 
@@ -32,6 +34,10 @@ def run_smoke(cwd):
         assert sessions[0]["title"] == "Synthetic smoke", payload
         assert sessions[0]["checked"] and not sessions[0]["running"], payload
         output = run("-y", "--dry-run", "--terminal", "windows-console" if os.name == "nt" else "xterm")
+        if os.name == "nt":
+            encoded = re.search(r"'-EncodedCommand' '([A-Za-z0-9+/=]+)'", output)
+            assert encoded, output
+            output = base64.b64decode(encoded.group(1), validate=True).decode("utf-16-le")
         assert "fake-claude-never-executed" in output and "smoke-session" in output, output
         print("CLI JSON discovery and dry-run passed with synthetic data and fake Claude binary.")
     finally:

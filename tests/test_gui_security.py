@@ -49,6 +49,7 @@ class GuiSecurityTest(unittest.TestCase):
             raise AssertionError("tests must never open a browser")
 
         patches = [
+            mock.patch("socket.getfqdn", return_value="localhost"),
             mock.patch.object(ccsr, "launch", fake_launch),
             mock.patch.object(ccsr, "recent_sessions", lambda: list(FAKE)),
             mock.patch.object(ccsr, "sessions_payload", lambda n: {"count": n, "sessions": []}),
