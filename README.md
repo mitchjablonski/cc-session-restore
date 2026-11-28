@@ -137,7 +137,7 @@ Only sessions you started yourself in a terminal are listed. SDK and background 
 
 - **This depends on Claude Code's internal files.** The session registry and transcript layout aren't a public API and may change in any release. If the list comes up empty or wrong, include the output of `cc-session-restore doctor` in your bug report. It reports the environment, registry field changes and why transcripts were skipped. The default output hides paths, session titles and IDs. Use `doctor --verbose` locally to see paths, titles and unknown field names, and review those details before sharing them.
 - **Pre-checking is a best guess.** It relies on Claude Code cleaning up its own files. Uncheck anything you don't want.
-- **Not every desktop path is tested yet.** WSL + Windows Terminal and tmux are tested, and the Linux terminal launchers are run on CI (headless, under Xvfb). Native Windows has hidden fake-command, process and shortcut integration checks; interactive Windows Terminal tabs and Start menu activation still need a desktop check. The macOS launchers are built from each terminal's documented command line but haven't been run on real machines yet. Reports and fixes are welcome.
+- **Not every desktop path is tested yet.** WSL + Windows Terminal and tmux are tested, and the Linux terminal launchers are run on CI (headless, under Xvfb). Native Windows has hidden fake-command, process and shortcut integration checks; interactive Windows Terminal tabs and Start menu activation still need a desktop check. On macOS, CI compiles the Terminal and iTerm2 AppleScript with hostile folder names and checks liveness, boot time and `--install`; opening real windows still needs a Mac check. Reports and fixes are welcome.
 
 ## Contributing
 
