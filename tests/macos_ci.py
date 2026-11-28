@@ -52,7 +52,11 @@ def run(argv, **kw):
 
 
 # ------------------------------------------------------------ hostile names
-PWNED = WORK / "PWNED"
+PWNED = "PWNED"  # relative: folder names can't hold a "/"
+
+
+def pwned():
+    return any(WORK.rglob(PWNED))
 HOSTILE = [
     'double "quote"',
     "back\\slash",
@@ -68,7 +72,7 @@ HOSTILE = [
     "non-ascii ünïcødé 日本語 🎉 é",
     "-dash leading",
 ]
-HOSTILE = [h.replace("{p}", str(PWNED)) for h in HOSTILE]
+HOSTILE = [h.replace("{p}", PWNED) for h in HOSTILE]
 REFUSED = ["new\nline", "ctrl\x03c rm -rf ~\r", "tab\there", "esc\x1b[31m", "del\x7f", "c1\x9b"]
 SHELLS = [s for s in ("/bin/zsh", "/bin/bash", "/bin/sh", shutil.which("fish")) if s and Path(s).exists()]
 check(len(SHELLS) >= 3, f"shells to test with: {SHELLS}")
@@ -95,7 +99,7 @@ for i, name in enumerate(HOSTILE):
         check(literal in argv[2], f"{terminal} script carries the command literal [{name!r}]")
         osacompile(argv[2], f"{terminal}-{i}")
     # The AppleScript literal decodes back to exactly the command we meant to type...
-    r = run(["osascript", "-e", "return " + literal])
+    r = run(["osascript", "-e", "return " + literal], cwd=str(WORK))
     check(r.returncode == 0 and r.stdout.rstrip("\n") == typed, f"AppleScript literal round-trips [{name!r}]")
     # ...and every shell that might receive it cds to the folder and runs claude, nothing else.
     for sh in SHELLS:
@@ -105,7 +109,7 @@ for i, name in enumerate(HOSTILE):
         check(r.returncode == 0 and os.path.realpath(rec.get("pwd", "")) == os.path.realpath(folder)
               and rec.get("args") == ["--resume", s["id"]],
               f"{Path(sh).name} runs it in the right folder [{name!r}] {r.stderr.strip()[:200]}")
-    check(not PWNED.exists(), f"no injection [{name!r}]")
+    check(not pwned(), f"no injection [{name!r}]")
 
 for name in REFUSED:
     s = {"id": "0000-x", "cwd": "/Users/x/" + name, "title": "t"}
@@ -128,14 +132,14 @@ evil = root / HOSTILE[7]
     + json.dumps({"type": "ai-title", "aiTitle": 'Evil "title" `touch %s` $(touch %s) \\' % (PWNED, PWNED)}) + "\n")
 for terminal in ("macos-terminal", "iterm"):
     r = run([sys.executable, str(TOOL), "--dry-run", "--terminal", terminal, "--open", "abcd-1234"],
-            env={**os.environ, "CLAUDE_CONFIG_DIR": str(config)})
+            env={**os.environ, "CLAUDE_CONFIG_DIR": str(config)}, cwd=str(WORK))
     lines = [ln for ln in r.stdout.splitlines() if ln.startswith("osascript")]
     check(r.returncode == 0 and len(lines) == 1, f"--dry-run --terminal {terminal} prints one command")
     if lines:
         argv = shlex.split(lines[0])
         check(argv[:2] == ["osascript", "-e"] and len(argv) == 3, f"--dry-run {terminal} output parses")
         osacompile(argv[2], f"cli-{terminal}")
-check(not PWNED.exists(), "no injection from the CLI path")
+check(not pwned(), "no injection from the CLI path")
 
 # ------------------------------------------------------------ detect_terminal
 saved = {k: os.environ.get(k) for k in ("TERM_PROGRAM", "TMUX", "CC_SESSION_RESTORE_TERMINAL")}
