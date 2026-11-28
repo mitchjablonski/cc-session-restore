@@ -1,7 +1,6 @@
 """Exercise the real loopback HTTP server without opening browsers or terminals."""
 import concurrent.futures
 import contextlib
-import http.client
 import json
 import queue
 import re
@@ -10,7 +9,7 @@ import threading
 import unittest
 from unittest import mock
 from urllib.parse import urlsplit
-from fixtures import load_app
+from fixtures import http_request, load_app
 
 
 class GuiTests(unittest.TestCase):
@@ -71,18 +70,7 @@ class GuiTests(unittest.TestCase):
             headers["X-CCSR-Token"] = token
         if method == "POST" and content_type is not None:
             headers["Content-Type"] = content_type
-        data = (body or "").encode("utf-8")
-        headers.setdefault("Host", "127.0.0.1:{}".format(self.url.port))
-        headers["Content-Length"] = str(len(data))
-        # Send headers and body together. The early 403/409 response may close
-        # the socket before http.client's separate body write on Windows.
-        request = "{} {} HTTP/1.1\r\n{}\r\n\r\n".format(
-            method, path, "\r\n".join("{}: {}".format(k, v) for k, v in headers.items()))
-        with socket.create_connection(("127.0.0.1", self.url.port), timeout=5) as conn:
-            conn.sendall(request.encode("ascii") + data)
-            with http.client.HTTPResponse(conn) as response:
-                response.begin()
-                return response.status, dict(response.getheaders()), response.read()
+        return http_request(self.url.port, method, path, body, headers, timeout=5)
 
     def authenticate(self):
         status, headers, page = self.request("/?" + self.url.query)
