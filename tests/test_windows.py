@@ -418,6 +418,8 @@ class PortableStringTests(unittest.TestCase):
         with mock.patch.object(restore, "IS_WSL", True), \
                 mock.patch.object(restore, "__file__", me), \
                 mock.patch.object(restore, "ephemeral_install", return_value=False), \
+                mock.patch.object(restore, "windows_programs_dir",
+                                  return_value=Path(tempfile.gettempdir()) / "no-such-programs"), \
                 mock.patch.dict(os.environ, {"WSL_DISTRO_NAME": "Ubuntu"}), \
                 mock.patch.object(restore, "windows_shortcut") as shortcut, \
                 mock.patch("builtins.print"):
