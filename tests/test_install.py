@@ -37,7 +37,13 @@ class InstallTestCase(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix="ccsr-install-")
         self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
+        self.root = Path(temp.name).resolve()
+        # WSL simulations use slash-rooted paths. On Windows those inherit the
+        # current drive, so run from the fixture's drive even when CI checks out
+        # on D: and creates temporary files on C:. Restore cwd before cleanup.
+        original_cwd = Path.cwd()
+        os.chdir(self.root)
+        self.addCleanup(os.chdir, original_cwd)
         self.home = self.root / "home"
         self.appdata = self.root / "appdata"
         self.config = self.root / "claude-config"
