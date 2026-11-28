@@ -428,9 +428,10 @@ class PortableStringTests(unittest.TestCase):
         script = base64.b64decode(arguments.split("-EncodedCommand ")[1]).decode("utf-16-le")
         self.assertTrue(script.startswith("Start-Process wsl.exe -WindowStyle Hidden -ArgumentList "))
         assert_no_raw(self, script, [me, str(Path(me).parent)])
+        folder = Path(me).resolve().parent  # macOS: /home resolves to /System/Volumes/Data/home
         values, _ = ps_values(script)
         self.assertEqual(values, ['-d Ubuntu --cd "%s" -- "%s" "./cc-session-restore" --gui'
-                                  % (Path(me).parent, sys.executable or "python3")])
+                                  % (folder, sys.executable or "python3")])
 
     def test_native_safety_check(self):
         for bad in ("", 'a"b', "C:\\a b\\"):

@@ -80,7 +80,10 @@ class GuiSecurityTest(unittest.TestCase):
     def stop_server(self):
         # A valid open ends the server loop; it also shows rejected requests didn't use up the open.
         if self.thread.is_alive():
-            self.request("POST", "/api/open", json.dumps({"ids": []}), self.good_headers())
+            try:
+                self.request("POST", "/api/open", json.dumps({"ids": []}), self.good_headers())
+            except (ConnectionError, http.client.RemoteDisconnected):
+                pass  # the test's own open already ended the loop; it's closing the socket
             self.thread.join(10)
         self.assertFalse(self.thread.is_alive())
 
