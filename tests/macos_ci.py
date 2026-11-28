@@ -133,11 +133,14 @@ evil = root / HOSTILE[7]
 for terminal in ("macos-terminal", "iterm"):
     r = run([sys.executable, str(TOOL), "--dry-run", "--terminal", terminal, "--open", "abcd-1234"],
             env={**os.environ, "CLAUDE_CONFIG_DIR": str(config)}, cwd=str(WORK))
-    lines = [ln for ln in r.stdout.splitlines() if ln.startswith("osascript")]
-    check(r.returncode == 0 and len(lines) == 1, f"--dry-run --terminal {terminal} prints one command")
-    if lines:
-        argv = shlex.split(lines[0])
-        check(argv[:2] == ["osascript", "-e"] and len(argv) == 3, f"--dry-run {terminal} output parses")
+    # The script spans several lines inside one shell-quoted argument.
+    try:
+        argv = shlex.split(r.stdout)
+    except ValueError:
+        argv = []
+    check(r.returncode == 0 and argv[:2] == ["osascript", "-e"] and len(argv) == 3,
+          f"--dry-run --terminal {terminal} prints one osascript command: {r.stdout[:300]!r} {r.stderr[:300]!r}")
+    if len(argv) == 3:
         osacompile(argv[2], f"cli-{terminal}")
 check(not pwned(), "no injection from the CLI path")
 
