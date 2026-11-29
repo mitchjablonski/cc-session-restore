@@ -13,25 +13,39 @@ import importlib.util
 import io
 import json
 import os
+import posixpath
 import plistlib
 import re
 import subprocess
 import sys
 import tempfile
 import time
+import types
 import unittest
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from unittest import mock
 
 SCRIPT = Path(__file__).resolve().parents[1] / "cc-session-restore"
 FAKE_SID = "11111111-2222-3333-4444-555555555555"
 
 
+def posix_fixture_path(path):
+    """A slash-rooted fixture path, including when the host has a drive letter."""
+    text = path.as_posix()
+    return text[len(path.drive):] if path.drive else text
+
+
 class InstallTestCase(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix="ccsr-install-")
         self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
+        self.root = Path(temp.name).resolve()
+        # WSL simulations use slash-rooted paths. On Windows those inherit the
+        # current drive, so run from the fixture's drive even when CI checks out
+        # on D: and creates temporary files on C:. Restore cwd before cleanup.
+        original_cwd = Path.cwd()
+        os.chdir(self.root)
+        self.addCleanup(os.chdir, original_cwd)
         self.home = self.root / "home"
         self.appdata = self.root / "appdata"
         self.config = self.root / "claude-config"
@@ -68,6 +82,18 @@ class InstallTestCase(unittest.TestCase):
         return fail
 
     def platform(self, wsl=False, windows=False, mac=False):
+        if wsl:
+            # Model WSLENV's translated APPDATA, not the Windows host's spelling.
+            os.environ["APPDATA"] = posix_fixture_path(self.appdata)
+            # Python 3.13's ntpath.isabs rejects slash-rooted paths. The target
+            # is WSL, so give only the loaded module POSIX path semantics.
+            target_os = types.SimpleNamespace(**vars(os))
+            target_os.path = types.SimpleNamespace(**vars(os.path))
+            target_os.path.isabs = lambda path: (posixpath.isabs(path) if self.m.IS_WSL
+                                                else os.path.isabs(path))
+            p = mock.patch.object(self.m, "os", target_os)
+            p.start()
+            self.addCleanup(p.stop)
         for name, value in (("IS_WSL", wsl), ("IS_WINDOWS", windows), ("IS_MAC", mac)):
             p = mock.patch.object(self.m, name, value)
             p.start()
@@ -82,7 +108,7 @@ class InstallTestCase(unittest.TestCase):
 
 class WindowsInstallTests(InstallTestCase):
     def programs(self):
-        return self.appdata / "Microsoft" / "Windows" / "Start Menu" / "Programs"
+        return Path(os.environ["APPDATA"]) / "Microsoft" / "Windows" / "Start Menu" / "Programs"
 
     def test_wsl_install_autostart_uses_same_launcher_with_flag(self):
         self.platform(wsl=True)
@@ -145,19 +171,22 @@ class WindowsInstallTests(InstallTestCase):
         self.platform(wsl=True)
         os.environ["WSL_DISTRO_NAME"] = "FakeDistro"
         hostile = "C:\\Users\\it\u2019s $(calc) `x '"
+        wsl_appdata = PurePosixPath("/fake/appdata")
         calls = []
 
         def fake_run(argv, **kw):
             calls.append(argv)
             if argv[0] == "wslpath":
                 assert argv[1] == "-w", argv
-                rel = Path(argv[2]).relative_to(self.appdata)
+                rel = PurePosixPath(argv[2]).relative_to(wsl_appdata)
                 out = hostile + "\\" + str(rel).replace("/", "\\")
                 return subprocess.CompletedProcess(argv, 0, out.encode("utf-8"), b"")
             assert argv[:3] == ["powershell.exe", "-NoProfile", "-Command"], argv
             return subprocess.CompletedProcess(argv, 0)
 
         with mock.patch.object(self.m, "windows_shortcut", self.real_windows_shortcut), \
+                mock.patch.object(self.m, "windows_programs_dir",
+                                  return_value=wsl_appdata / "Microsoft/Windows/Start Menu/Programs"), \
                 mock.patch.object(self.m.subprocess, "run", fake_run):
             self.run_main("--install", "--autostart")
         scripts = [c[3] for c in calls if c[0] == "powershell.exe"]
@@ -243,7 +272,10 @@ class LinuxInstallTests(InstallTestCase):
     def test_install_autostart_writes_desktop_files(self):
         self.platform()
         self.run_main("--install", "--autostart")
-        quoted = f'"{sys.executable}" "{SCRIPT}"'
+        # Desktop Entry string parsing unescapes backslashes once before Exec
+        # parsing does so again. Host Windows paths therefore need four slashes.
+        quoted = '"{}" "{}"'.format(str(sys.executable).replace("\\", "\\" * 4),
+                                     str(SCRIPT).replace("\\", "\\" * 4))
         menu = self.read_desktop(self.home / ".local/share/applications/cc-session-restore.desktop")
         self.assertEqual(menu["Exec"], quoted + " --gui")
         self.assertEqual(menu["Categories"], "Development;")
@@ -334,40 +366,31 @@ class DryRunTests(InstallTestCase):
                 self.assertNotIn("Removed", out)
 
 
-STUB_CMD = r'''#!/usr/bin/env python3
-import json, os, sys
-with open(os.environ["FAKE_CMD_LOG"], "a") as f:
-    f.write(json.dumps([sys.argv[1:], os.getcwd()]) + "\n")
-with open(os.environ["FAKE_CMD_OUT"], "rb") as f:
-    sys.stdout.buffer.write(f.read())
-'''
-STUB_WSLPATH = r'''#!/usr/bin/env python3
-import os, sys
-mode, path = sys.argv[1], sys.argv[2]
-assert mode == "-u", mode
-if len(path) > 2 and path[1] == ":":
-    path = os.environ["FAKE_DRIVES"] + "/" + path[0].lower() + path[2:].replace("\\", "/")
-sys.stdout.buffer.write(path.encode("utf-8", "surrogateescape") + b"\n")
-'''
-
-
 class WslAppdataTests(InstallTestCase):
-    """windows_programs_dir() on WSL with stub cmd.exe and wslpath on PATH."""
+    """Model WSL cmd.exe/wslpath without executing host-specific programs."""
 
     def setUp(self):
         super().setUp()
         self.platform(wsl=True)
-        bin_dir = self.root / "bin"
-        bin_dir.mkdir()
-        for name, text in (("cmd.exe", STUB_CMD), ("wslpath", STUB_WSLPATH)):
-            (bin_dir / name).write_text(text)
-            (bin_dir / name).chmod(0o755)
         self.out_file, self.log = self.root / "cmd-out", self.root / "cmd-log"
         self.drives = self.root / "drives"
         del os.environ["APPDATA"]
-        os.environ.update({"PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
-                           "FAKE_CMD_OUT": str(self.out_file), "FAKE_CMD_LOG": str(self.log),
-                           "FAKE_DRIVES": str(self.drives)})
+        p = mock.patch.object(self.m.subprocess, "run", self.fake_run)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def fake_run(self, argv, **kwargs):
+        if argv[0] == "cmd.exe":
+            self.assertEqual(argv, ["cmd.exe", "/d", "/c", "echo %APPDATA%"])
+            with self.log.open("a", encoding="utf-8") as f:
+                f.write(json.dumps([argv[1:], kwargs.get("cwd")]) + "\n")
+            return subprocess.CompletedProcess(argv, 0, self.out_file.read_bytes(), b"")
+        self.assertEqual(argv[:2], ["wslpath", "-u"])
+        win = PureWindowsPath(argv[2])
+        translated = self.drives / win.drive[0].lower()
+        translated = translated.joinpath(*win.parts[1:])
+        return subprocess.CompletedProcess(argv, 0,
+            (posix_fixture_path(translated) + "\n").encode("utf-8"), b"")
 
     def cmd_says(self, data):
         self.out_file.write_bytes(data)
@@ -379,7 +402,9 @@ class WslAppdataTests(InstallTestCase):
 
     def programs(self):
         try:
-            return self.m.windows_programs_dir()
+            # Slash-rooted Windows-host fixture paths refer to the current
+            # drive; normalize only for comparison with our absolute fixture.
+            return self.m.windows_programs_dir().resolve()
         except SystemExit as e:
             self.die_message = str(e.code)
             raise

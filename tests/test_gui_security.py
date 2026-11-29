@@ -3,7 +3,6 @@
 Nothing is launched: `launch` and `recent_sessions` are replaced with fakes,
 the browser is never opened, and requests go to 127.0.0.1 via http.client.
 """
-import http.client
 import importlib.machinery
 import importlib.util
 import json
@@ -12,6 +11,7 @@ import threading
 import unittest
 from pathlib import Path
 from unittest import mock
+from fixtures import http_request
 
 SCRIPT = Path(__file__).resolve().parent.parent / "cc-session-restore"
 
@@ -49,6 +49,7 @@ class GuiSecurityTest(unittest.TestCase):
             raise AssertionError("tests must never open a browser")
 
         patches = [
+            mock.patch("socket.getfqdn", return_value="localhost"),
             mock.patch.object(ccsr, "launch", fake_launch),
             mock.patch.object(ccsr, "recent_sessions", lambda: list(FAKE)),
             mock.patch.object(ccsr, "sessions_payload", lambda n: {"count": n, "sessions": []}),
@@ -91,15 +92,10 @@ class GuiSecurityTest(unittest.TestCase):
         self.assertFalse(self.thread.is_alive())
 
     def request(self, method, path, body=None, headers=None):
-        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
-        try:
-            conn.request(method, path, body=body, headers=headers or {})
-            res = conn.getresponse()
-            if method == "POST" and path == "/api/open" and res.status == 200:
-                self.opened = True
-            return res.status, res.headers, res.read().decode("utf-8")
-        finally:
-            conn.close()
+        status, headers, body = http_request(self.port, method, path, body, headers)
+        if method == "POST" and path == "/api/open" and status == 200:
+            self.opened = True
+        return status, headers, body.decode("utf-8")
 
     def good_headers(self, **extra):
         h = {"Cookie": self.cookie, "X-CCSR-Token": self.token, "Content-Type": "application/json"}
