@@ -146,7 +146,7 @@ class GuiTests(unittest.TestCase):
                 # Bound the test even if a platform unexpectedly permits the bind.
                 run_gui = self.app.run_gui
                 with mock.patch.object(self.app, "run_gui", side_effect=lambda *a, **kw:
-                                       run_gui(*a, idle_timeout=0.1, **kw)):
+                                       run_gui(*a, **dict(kw, idle_timeout=0.1))):
                     self.app.main(["--gui", "--no-browser", "--port", str(port)])
         self.assertIn("can't listen on port {}".format(port), str(error.exception))
         self.assertIn("--port", str(error.exception))
