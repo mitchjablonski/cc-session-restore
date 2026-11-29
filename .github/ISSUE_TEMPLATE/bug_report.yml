@@ -7,7 +7,7 @@ body:
       value: |
         Thanks for reporting. **Please don't paste private details.** Session titles, folder paths, user names and transcript text can all be personal. Replace them with placeholders such as `~/project-a` or `my session` before you submit.
 
-        For a security problem, don't open an issue. See [SECURITY.md](https://github.com/mitchjablonski/cc-session-restore/blob/main/SECURITY.md).
+        Keep security details out of this form. Follow [SECURITY.md](https://github.com/mitchjablonski/cc-session-restore/blob/main/SECURITY.md) to report them privately.
   - type: textarea
     id: what-happened
     attributes:
@@ -72,5 +72,7 @@ body:
     id: output
     attributes:
       label: Other output
-      description: Error messages, or the output of the same command with `--dry-run`. Check it for private paths first.
+      description: |
+        Prefer reproducing with the synthetic session in CONTRIBUTING.md. Share only the relevant error or `--dry-run` lines.
+        If you use a real session, redact paths, session IDs, custom arguments (including `CC_SESSION_RESTORE_CLAUDE_ARGS`) and any credentials or tokens before sharing.
       render: text

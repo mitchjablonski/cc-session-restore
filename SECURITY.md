@@ -2,9 +2,9 @@
 
 ## Reporting a problem
 
-Please report security problems privately, through GitHub's private vulnerability reporting: on this repository's **Security** tab, click **Report a vulnerability**. Don't open a public issue or pull request for them.
+Open a GitHub issue that only asks for a private way to contact a maintainer. Keep every detail of the problem out of that issue and any public pull request. Once a maintainer gives you a private channel, send the report there.
 
-If that button isn't there, open an issue that only asks for a private way to get in touch. Leave out every detail of the problem.
+If you see **Report a vulnerability** on this repository's **Security** tab, you can use that private form directly.
 
 Say what an attacker could do, what they need to start with (another local user? a web page you visit?) and how to reproduce it. Use made-up session names and paths.
 
