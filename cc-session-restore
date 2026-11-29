@@ -124,7 +124,8 @@ def boot_info():
                 bt = time.time() - k32.GetTickCount64() / 1000
             elif IS_MAC:
                 source = "sysctl kern.boottime"
-                out = subprocess.run(["sysctl", "-n", "kern.boottime"], capture_output=True,
+                sysctl = "/usr/sbin/sysctl" if Path("/usr/sbin/sysctl").exists() else "sysctl"
+                out = subprocess.run([sysctl, "-n", "kern.boottime"], capture_output=True,
                                      text=True, timeout=5).stdout
                 m = re.search(r"sec = (\d+)", out)
                 bt = int(m.group(1)) if m else None
@@ -195,6 +196,20 @@ def _alive_windows(pid, started_ms=None):
         k32.CloseHandle(h)
 
 
+def _proc_age(pid):
+    """Seconds since process pid started, via ps (for systems without /proc), or None."""
+    try:
+        out = subprocess.run(["ps", "-o", "etime=", "-p", str(pid)], capture_output=True,
+                             text=True, timeout=5).stdout.strip()
+        m = re.fullmatch(r"(?:(?:(\d+)-)?(\d+):)?(\d+):(\d+)", out)
+        if not m:
+            return None
+        d, h, mi, se = (int(g or 0) for g in m.groups())
+        return ((d * 24 + h) * 60 + mi) * 60 + se
+    except Exception:
+        return None
+
+
 def is_alive(d):
     """True if a registry entry's process is still running."""
     pid = d.get("pid")
@@ -221,6 +236,10 @@ def is_alive(d):
     except PermissionError:
         return True
     except OSError:
+        return False
+    # Same pid but a process that started well after the session did -> pid reused.
+    age = _proc_age(pid) if started else None
+    if age is not None and time.time() - age > started + PID_REUSE_SLACK_MS / 1000 + 2:
         return False
     return True
 
@@ -561,7 +580,8 @@ def detect_terminal(required=True):
             return "iterm"
         if os.environ.get("TERM_PROGRAM") == "Apple_Terminal":
             return "macos-terminal"
-        return "iterm" if Path("/Applications/iTerm.app").exists() else "macos-terminal"
+        has_iterm = any((d / "iTerm.app").exists() for d in (Path("/Applications"), Path.home() / "Applications"))
+        return "iterm" if has_iterm else "macos-terminal"
     # Linux: the terminal we're running in, if we can tell, else the first one installed.
     if os.environ.get("WEZTERM_PANE"):
         return "wezterm"
@@ -599,12 +619,22 @@ def claude_cmd(s):
 
 
 def applescript_str(text):
+    """An AppleScript string literal. Control characters are refused, not escaped:
+    the text ends up typed into a terminal, where they would act as keystrokes."""
+    if re.search(r"[\x00-\x1f\x7f-\x9f]", text):
+        raise ValueError("contains control characters")
     return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
 def konsole_quote(text):
     """Shell "..." quoting that writes every $ as \\$, which Konsole doesn't expand."""
     return '"' + re.sub(r'([\\"$`])', r"\\\1", text) + '"'
+
+
+def typed_quote(arg):
+    """shlex.quote that also holds in fish, where '\\' is special even inside '...'.
+    For commands typed into your own shell (Terminal's do script, iTerm's write text)."""
+    return shlex.quote(arg).replace("\\", "'\"\\\\\"'")
 
 
 def wt(args):
@@ -720,20 +750,51 @@ def launch_cmd(s, terminal):
     sh = [*login_shell(), inner]
     if terminal == "tmux":
         return ["tmux", "new-window", "-n", title, "-c", cwd, shlex.join(sh)], {}
-    cd_and_run = applescript_str("cd " + shlex.quote(cwd) + " && " + inner)
+    if terminal in ("macos-terminal", "iterm"):
+        # Typed into a fresh shell in the new tab, so it is your login shell that runs it.
+        try:
+            cd_and_run = applescript_str("cd " + typed_quote(cwd) + " && " + inner)
+        except ValueError as e:
+            raise ValueError(f"folder or command {e}") from None
     if terminal == "macos-terminal":
-        script = ('set wasRunning to application "Terminal" is running\n'
-                  'tell application "Terminal"\nactivate\n'
-                  f'if wasRunning then\ndo script {cd_and_run}\n'
-                  f'else\ndelay 0.5\ndo script {cd_and_run} in window 1\nend if\nend tell')
+        # Launching Terminal opens a window by itself: use that one instead of adding
+        # a second, unless it's busy (e.g. a restored window running something).
+        script = ('set wasRunning to application id "com.apple.Terminal" is running\n'
+                  'tell application id "com.apple.Terminal"\n'
+                  'activate\n'
+                  'if not wasRunning then\n'
+                  'repeat 50 times\n'
+                  'if (count of windows) > 0 then exit repeat\n'
+                  'delay 0.1\n'
+                  'end repeat\n'
+                  'end if\n'
+                  'if not wasRunning and (count of windows) = 1 and not (busy of selected tab of window 1) then\n'
+                  f'do script {cd_and_run} in window 1\n'
+                  'else\n'
+                  f'do script {cd_and_run}\n'
+                  'end if\n'
+                  'end tell')
         return ["osascript", "-e", script], {}
     if terminal == "iterm":
-        script = ('set wasRunning to application "iTerm2" is running\n'
-                  'tell application "iTerm2"\nactivate\n'
-                  'if not wasRunning then delay 1\n'
-                  'if (count of windows) = 0 then\ncreate window with default profile\n'
-                  'else if wasRunning then\ntell current window to create tab with default profile\nend if\n'
-                  f'tell current session of current window to write text {cd_and_run}\nend tell')
+        # Same for iTerm2: reuse the window it opened on launch, else add a tab.
+        script = ('set wasRunning to application id "com.googlecode.iterm2" is running\n'
+                  'tell application id "com.googlecode.iterm2"\n'
+                  'activate\n'
+                  'if not wasRunning then\n'
+                  'repeat 50 times\n'
+                  'if (count of windows) > 0 then exit repeat\n'
+                  'delay 0.1\n'
+                  'end repeat\n'
+                  'end if\n'
+                  'set w to missing value\n'
+                  'if (count of windows) > 0 then set w to current window\n'
+                  'if w is missing value then\n'
+                  'set w to (create window with default profile)\n'
+                  'else if wasRunning or (count of windows) > 1 or (count of tabs of w) > 1 then\n'
+                  'tell w to create tab with default profile\n'
+                  'end if\n'
+                  f'tell current session of w to write text {cd_and_run}\n'
+                  'end tell')
         return ["osascript", "-e", script], {}
     linux = {
         # --opt=value, so a title starting with "-" isn't taken for an option.
@@ -1457,7 +1518,12 @@ def install(autostart=False, dry_run=False):
             add(path, what, lambda path=path, spec=spec: windows_shortcut(*spec, path),
                 f"{spec[1]} {spec[2]}")
     elif IS_MAC:
-        script = f"#!/bin/sh\nexec {shlex.quote(python)} {shlex.quote(str(me))} --gui\n"
+        env = ""
+        if not os.environ.get("CC_SESSION_RESTORE_TERMINAL") and detect_terminal() == "iterm":
+            # A .command file opens in Terminal, which would otherwise make it the default.
+            env = 'export CC_SESSION_RESTORE_TERMINAL="${CC_SESSION_RESTORE_TERMINAL:-iterm}"\n'
+        script = (f"#!/bin/sh\n{env}exec {shlex.quote(python)} {shlex.quote(str(me))} "
+                  '--gui "$@"\n')
 
         def write_command():
             launcher.write_text(script)

@@ -239,7 +239,7 @@ class MacInstallTests(InstallTestCase):
         self.run_main("--install", "--autostart")
         command = self.home / "Applications" / "Claude Code sessions.command"
         self.assertTrue(os.access(command, os.X_OK))
-        self.assertTrue(command.read_text().rstrip().endswith(" --gui"))
+        self.assertTrue(command.read_text().rstrip().endswith(' --gui "$@"'))
         agent = self.home / "Library" / "LaunchAgents" / "com.github.mitchjablonski.cc-session-restore.plist"
         with open(agent, "rb") as f:
             plist = plistlib.load(f)
@@ -260,6 +260,21 @@ class MacInstallTests(InstallTestCase):
         self.assertFalse(command.exists())
         self.assertEqual(list((self.home / "Library" / "LaunchAgents").iterdir()), [])
         self.assertEqual(out.count("Removed "), 2)
+
+
+    def test_command_pins_iterm_only_when_installed_from_it(self):
+        self.platform(mac=True)
+        command = self.home / "Applications" / "Claude Code sessions.command"
+        for env, pinned in (({"TERM_PROGRAM": "Apple_Terminal"}, False),
+                            ({"TERM_PROGRAM": "iTerm.app"}, True),
+                            ({"TERM_PROGRAM": "iTerm.app", "CC_SESSION_RESTORE_TERMINAL": "tmux"}, False)):
+            with self.subTest(env=env), mock.patch.dict(os.environ, env):
+                os.environ.pop("TMUX", None)
+                if "CC_SESSION_RESTORE_TERMINAL" not in env:
+                    os.environ.pop("CC_SESSION_RESTORE_TERMINAL", None)
+                self.run_main("--install")
+                text = command.read_text()
+                self.assertEqual("CC_SESSION_RESTORE_TERMINAL" in text, pinned, text)
 
 
 class LinuxInstallTests(InstallTestCase):

@@ -1,0 +1,44 @@
+name: macOS
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos:
+    # Compiles the generated AppleScript (osacompile) and checks liveness, boot time
+    # and --install. It never launches Terminal or iTerm2.
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install iTerm2 (for its AppleScript dictionary) and fish
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: |
+          brew install --cask iterm2
+          brew install fish
+          ls -d /Applications/iTerm.app
+          # Make sure osacompile can resolve the app by its bundle id without opening it.
+          /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f /Applications/iTerm.app || true
+
+      - name: Versions
+        run: |
+          sw_vers
+          python3 --version
+
+      - name: macOS checks
+        run: python3 tests/macos_ci.py

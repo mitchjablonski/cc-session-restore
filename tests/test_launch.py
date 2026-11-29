@@ -91,6 +91,8 @@ class LaunchCommandTests(unittest.TestCase):
                 # Decode just the AppleScript literal, independently of its encoder.
                 marker = "write text " if terminal == "iterm" else "do script "
                 literal = argv[2].split(marker, 1)[1].splitlines()[0]
+                if literal.endswith(" in window 1"):  # Terminal reusing its launch window
+                    literal = literal[:-len(" in window 1")]
                 self.assertTrue(literal.startswith('"') and literal.endswith('"'))
                 encoded = literal[1:-1]
                 decoded = ""
@@ -105,6 +107,23 @@ class LaunchCommandTests(unittest.TestCase):
                 self.assertEqual(parts[:3], ["cd", self.session["cwd"], "&&"])
                 self.assertEqual(parts[3:], [self.binary, "--resume", self.session["id"], "--model", "fake model"])
                 self.assertEqual(kwargs, {})
+
+    def test_mac_terminals_refuse_control_characters_in_folder(self):
+        # The command is typed into a shell: Ctrl-C + CR would run what follows.
+        for cwd in ("/x\x03rm -rf ~\r", "/new\nline", "/esc\x1b[0m", "/c1\x9b"):
+            for terminal in ("iterm", "macos-terminal"):
+                with self.subTest(cwd=cwd, terminal=terminal):
+                    with self.assertRaises(ValueError):
+                        restore.launch_cmd(dict(self.session, cwd=cwd), terminal)
+        errors = restore.launch([dict(self.session, cwd="/x\x03y")], dry_run=True,
+                                terminal="iterm", log=lambda *a: None)
+        self.assertEqual(len(errors), 1)
+
+    def test_typed_quote_keeps_backslashes_for_fish(self):
+        quoted = restore.typed_quote("a\\b 'c'")
+        self.assertEqual(shlex.split(quoted), ["a\\b 'c'"])
+        # Inside fish's '...', a backslash only escapes ' and \; none may be left there.
+        self.assertNotIn("\\", quoted.replace('"\\\\"', ""))
 
     def test_wsl_preserves_shell_after_terminal_separator_escape(self):
         argv, kwargs = restore.launch_cmd(self.session, "wsl")
