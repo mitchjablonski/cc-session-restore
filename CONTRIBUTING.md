@@ -23,17 +23,21 @@ The unit tests do this for you and run on CI: `python3 -m unittest discover -s t
 
 ### 1. A fake config folder
 
-`CLAUDE_CONFIG_DIR` tells the tool where to find Claude Code's files. Make a small one:
+From the repository root, run `bash` to start a separate shell for the walkthrough. Set `CLAUDE_CONFIG_DIR` to a synthetic fixture so the tool reads only the demo session:
 
 ```bash
-T=$(mktemp -d)
-P=~/ccsr-demo-project                  # the session's folder: must exist, and not be under /tmp
+T=$(mktemp -d "$HOME/.ccsr-demo.XXXXXXXX") || exit 1
+readonly T
+trap 'rm -rf -- "$T"' EXIT
+P="$T/project"
 ID=11111111-2222-3333-4444-555555555555
 mkdir -p "$T/claude/projects/demo" "$T/claude/sessions" "$P"
 
 # A transcript: its first line with a cwd gives the folder; entrypoint must be "cli".
-printf '{"type":"user","cwd":"%s","entrypoint":"cli"}\n{"type":"custom-title","customTitle":"demo session"}\n' \
-  "$P" > "$T/claude/projects/demo/$ID.jsonl"
+{
+  python3 -c 'import json, sys; print(json.dumps({"type": "user", "cwd": sys.argv[1], "entrypoint": "cli"}))' "$P"
+  printf '%s\n' '{"type":"custom-title","customTitle":"demo session"}'
+} > "$T/claude/projects/demo/$ID.jsonl"
 
 # A leftover registry file whose process started long before the last boot,
 # so the session shows as "was open" and gets pre-checked.
@@ -43,16 +47,20 @@ printf '{"pid":999999,"sessionId":"%s","startedAt":1000000000000,"entrypoint":"c
 export CLAUDE_CONFIG_DIR="$T/claude"
 ```
 
-Sessions whose folder is in a temp directory (`/tmp`, `/private/tmp`, `/var/folders` or the system temp folder) or doesn't exist are skipped, which is why `P` lives in your home folder. Delete it when you're done.
+The project must be outside the OS temp directories (`/tmp`, `/private/tmp`, `/var/folders` and the system temp directory). When you exit the shell, the trap removes the fixture directory created by `mktemp`.
 
 ### 2. A fake `claude`
 
 `CC_SESSION_RESTORE_CLAUDE_BIN` replaces the `claude` command. Use a script that just records how it was called, and give its full path, because sessions start in a login shell with its own `PATH`:
 
 ```bash
-printf '#!/bin/sh\necho "claude $*" >> "%s/calls.log"\n' "$T" > "$T/fake-claude"
+cat > "$T/fake-claude" <<'SH'
+#!/bin/sh
+printf '%s\n' "$*" >> "$(dirname "$0")/calls.log"
+SH
 chmod +x "$T/fake-claude"
 export CC_SESSION_RESTORE_CLAUDE_BIN="$T/fake-claude"
+unset CC_SESSION_RESTORE_CLAUDE_ARGS
 ```
 
 ### 3. `--dry-run`
@@ -70,35 +78,37 @@ export CC_SESSION_RESTORE_CLAUDE_BIN="$T/fake-claude"
 
 ### 4. The web page: `--gui --no-browser`
 
-`--no-browser` prints the page's URL and doesn't open a browser. The server runs in the foreground, so drive it with `curl` from a second shell:
+`--no-browser` prints the page's URL and leaves the server running in the foreground:
 
 ```bash
-./cc-session-restore --gui --no-browser          # prints cc-session-restore: http://127.0.0.1:PORT/?t=TOKEN
-
-# in a second shell:
-curl -c jar "http://127.0.0.1:PORT/?t=TOKEN" >/dev/null    # swaps the token for a cookie
-curl -b jar http://127.0.0.1:PORT/api/sessions
+./cc-session-restore --gui --no-browser
 ```
 
-Clicking **Open** (or POSTing to `/api/open`) really launches sessions, so do it only with step 5 in place.
+Open the printed URL in a browser and keep it private. Inspect the synthetic session without clicking **Open**, which launches sessions. Stop the server with Ctrl+C when you finish.
+
+For automated checks that leave the browser closed and mock launches, run `python3 -m unittest discover -s tests -p 'test_gui*.py'`. The tests exercise the one-time link, session cookie and `X-CCSR-Token` header.
 
 ### 5. Real launches in a private tmux server
 
-To run real launches without new windows, run them in a tmux server of their own. Force the tmux launcher with `CC_SESSION_RESTORE_TERMINAL=tmux`: on WSL and Windows the tool picks Windows Terminal before it looks at `$TMUX`. The launcher runs `tmux new-window`, which goes to the server named in `$TMUX`:
+On Linux, macOS and WSL, use a tmux server with a socket inside the fixture directory to keep real launches in the walkthrough. Force `CC_SESSION_RESTORE_TERMINAL=tmux` because WSL can pick Windows Terminal before checking `$TMUX`.
 
 ```bash
-tmux -L ccsr-test new-session -d
-export TMUX="$(tmux -L ccsr-test display -p '#{socket_path}'),0,0"
-export CC_SESSION_RESTORE_TERMINAL=tmux
-./cc-session-restore -y --dry-run                # check: it must print only tmux commands
-
-./cc-session-restore -y                          # or --gui --no-browser, then POST to /api/open
-sleep 2; cat "$T/calls.log"                      # claude --resume 1111...
-tmux -L ccsr-test kill-server
+(
+  socket="$T/tmux.sock"
+  unset TMUX
+  tmux -S "$socket" -f /dev/null new-session -d -s ccsr-test || exit 1
+  trap 'tmux -S "$socket" kill-server' EXIT
+  export TMUX="$socket,0,0"
+  export CC_SESSION_RESTORE_TERMINAL=tmux
+  ./cc-session-restore -y --dry-run              # check: it must print only tmux commands
+  ./cc-session-restore -y
+  sleep 2
+  cat "$T/calls.log"                            # --resume 1111...
+)
 ```
 
 Each session starts in a login shell, which can take a moment, so give it a second or two before reading the log. The fake `claude` exits straight away, so its tmux window closes again.
 
 ## Reporting bugs
 
-Use the [bug report form](https://github.com/mitchjablonski/cc-session-restore/issues/new?template=bug_report.yml). For security problems, follow [SECURITY.md](SECURITY.md) instead of opening a public issue.
+Use the [bug report form](https://github.com/mitchjablonski/cc-session-restore/issues/new?template=bug_report.yml). For security problems, follow [SECURITY.md](SECURITY.md) and keep the details private.
