@@ -23,7 +23,7 @@ The unit tests do this for you and run on CI: `python3 -m unittest discover -s t
 
 ### 1. A fake config folder
 
-Start a fresh Bash shell from the repository root. Set `CLAUDE_CONFIG_DIR` to a synthetic fixture so the tool reads only the demo session:
+From the repository root, run `bash` to start a separate shell for the walkthrough. Set `CLAUDE_CONFIG_DIR` to a synthetic fixture so the tool reads only the demo session:
 
 ```bash
 T=$(mktemp -d "$HOME/.ccsr-demo.XXXXXXXX") || exit 1
