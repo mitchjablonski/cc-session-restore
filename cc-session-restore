@@ -150,9 +150,10 @@ def _win_dll(name):
     return ctypes.WinDLL(name, use_last_error=True)
 
 
-# A process created this long after the session's startedAt is a different
-# process that reused the pid. Creation precedes startedAt, so only the late
-# side needs a bound; the slack absorbs clock adjustments.
+# A process created this long after a registry file was last written is a
+# different process that reused the pid: the owner was already running when it
+# wrote the file. Only the late side needs a bound; the slack absorbs clock
+# adjustments.
 PID_REUSE_SLACK_MS = 10_000
 
 
@@ -215,12 +216,16 @@ def is_alive(d):
     pid = d.get("pid")
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
         return False
-    # Started before the last boot -> dead, whatever holds that pid now.
-    started, bt = num(d.get("startedAt")) / 1000, boot_time()
+    # A resumed session keeps its original startedAt, which can predate the boot.
+    # The owning process was alive whenever it wrote the file, so use the latest
+    # timestamp it wrote.
+    last_ms = max(num(d.get("startedAt")), num(d.get("updatedAt")), num(d.get("statusUpdatedAt")))
+    # Last written before the last boot -> dead, whatever holds that pid now.
+    started, bt = last_ms / 1000, boot_time()
     if started and bt and started < bt - 60:
         return False
     if IS_WINDOWS:
-        return _alive_windows(pid, num(d.get("startedAt")))  # same pid, newer process -> dead
+        return _alive_windows(pid, last_ms)  # same pid, newer process -> dead
     stat = Path(f"/proc/{pid}/stat")
     if stat.exists() or sys.platform.startswith("linux"):
         try:
