@@ -178,6 +178,8 @@ check(csr.is_alive({"pid": os.getpid(), "startedAt": ms(time.time())}), "is_aliv
 check(csr.is_alive({"pid": live.pid}), "is_alive: live pid, no startedAt")
 check(not csr.is_alive({"pid": dead.pid, "startedAt": ms(time.time())}), "is_alive: dead pid")
 check(not csr.is_alive({"pid": live.pid, "startedAt": ms(bt - 3600)}), "is_alive: started before boot")
+check(csr.is_alive({"pid": live.pid, "startedAt": ms(bt - 3600), "updatedAt": ms(time.time())}),
+      "is_alive: resumed session (startedAt before boot, updated since)")
 check(not csr.is_alive({"pid": live.pid, "startedAt": ms(time.time() - 600)}),
       "is_alive: pid reused by a newer process")
 check(csr.is_alive({"pid": 1, "startedAt": ms(bt + 1)}), "is_alive: other user's process (launchd)")

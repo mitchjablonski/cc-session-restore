@@ -115,5 +115,49 @@ class DiscoveryTests(unittest.TestCase):
         return {"id": sid, "seen": seen, "was_open": True, "running": running}
 
 
+class LivenessTests(unittest.TestCase):
+    """A resumed session keeps its original startedAt, which can predate the boot."""
+
+    def setUp(self):
+        self.app = load_app()
+        p = patch.object(self.app, "boot_time", return_value=NOW)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def windows_alive(self, entry):
+        with patch.object(self.app, "IS_WINDOWS", True), \
+                patch.object(self.app, "_alive_windows", return_value=True) as alive:
+            return self.app.is_alive(entry), alive
+
+    def test_resumed_session_uses_latest_timestamp(self):
+        before, after = (NOW - 2 * DAY) * 1000, (NOW + 600) * 1000
+        result, alive = self.windows_alive({"pid": 7, "startedAt": before, "updatedAt": after})
+        self.assertTrue(result)
+        alive.assert_called_once_with(7, after)
+        result, alive = self.windows_alive({"pid": 7, "startedAt": before, "statusUpdatedAt": after})
+        self.assertTrue(result)
+        alive.assert_called_once_with(7, after)
+
+    def test_entry_last_written_before_boot_is_dead(self):
+        before = (NOW - 2 * DAY) * 1000
+        for entry in ({"pid": 7, "startedAt": before},
+                      {"pid": 7, "startedAt": before, "updatedAt": before + 1000}):
+            result, alive = self.windows_alive(entry)
+            self.assertFalse(result)
+            alive.assert_not_called()
+
+    @unittest.skipUnless(os.path.exists("/proc/self/stat"), "needs procfs")
+    def test_resumed_session_on_procfs(self):
+        start_ticks = open("/proc/self/stat").read().rsplit(")", 1)[1].split()[19]
+        with open("/proc/stat") as f:
+            boot = next(int(line.split()[1]) for line in f if line.startswith("btime "))
+        before, after = (boot - DAY) * 1000, (boot + 120) * 1000
+        entry = {"pid": os.getpid(), "procStart": start_ticks, "startedAt": before}
+        with patch.object(self.app, "boot_time", return_value=boot):
+            self.assertFalse(self.app.is_alive(entry))
+            self.assertTrue(self.app.is_alive(dict(entry, updatedAt=after)))
+            self.assertFalse(self.app.is_alive(dict(entry, updatedAt=after, procStart="1")))
+
+
 if __name__ == "__main__":
     unittest.main()
