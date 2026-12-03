@@ -60,7 +60,7 @@ loader.exec_module(restore)
 @unittest.skipUnless(os.name == "nt", "native Windows integration")
 class WindowsTests(unittest.TestCase):
     # Arguments that trip up cmd, Windows PowerShell 5.1 or argv parsing.
-    TRICKY = ["--name=two words", "", "a&b^|<>!()", "%CCSR_TEST_EXPAND%", "%%", "100%",
+    TRICKY = ["--name=two words", "", "a&b^|<>!()", "%CCSR_TEST_EXPAND%", "!CCSR_TEST_EXPAND!", "%%", "100%",
               "C:\\a b\\", "C:\\end\\\\", "x\\", "caf\u00e9 \u65e5\u672c " + HOSTILE]
 
     def setUp(self):
@@ -183,9 +183,9 @@ class WindowsTests(unittest.TestCase):
         import winreg
         self.set_command_processor(AutoRun=(winreg.REG_EXPAND_SZ, "cd /d %TEMP%"),
                                    DelayedExpansion=(winreg.REG_DWORD, 1))
-        # The settings are live: a plain cmd moves to %TEMP% and eats the "!".
-        plain = self.run_hidden([os.environ["ComSpec"], "/c", "cd & echo a!b"], cwd=str(self.folder))
-        self.assertNotIn("a!b", plain.stdout)
+        # The settings are live: a plain cmd moves to %TEMP% and expands !VAR!.
+        plain = self.run_hidden([os.environ["ComSpec"], "/c", "cd & echo !CCSR_TEST_EXPAND!"], cwd=str(self.folder))
+        self.assertIn("SHOULD_NOT_EXPAND", plain.stdout)
         self.assertIn(os.path.normcase(os.environ["TEMP"]), os.path.normcase(plain.stdout))
         self.check_tricky(self.shim)
 
@@ -303,7 +303,7 @@ class WindowsTests(unittest.TestCase):
         self.assertIn("$PSNativeCommandArgumentPassing = 'Legacy'", script)
         self.assertIn("& $env:ComSpec ", script)
         values = ps_values(script)[0]
-        self.assertEqual(values[:3], ["/v:off", '"', '"' + str(self.shim) + '"'])
+        self.assertEqual(values[1:4], ["/v:off", '"', '"' + str(self.shim) + '"'])
         self.assertIn(restore.native_arg(self.session["id"], batch=True), ps_values(script)[0])
 
     def test_pid_reuse_is_dead(self):
