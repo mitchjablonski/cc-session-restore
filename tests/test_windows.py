@@ -90,10 +90,7 @@ class WindowsTests(unittest.TestCase):
 
     def shells(self):
         """Windows PowerShell 5.1, and PowerShell 7 where installed (as on CI)."""
-        found = ["powershell.exe"]
-        if shutil.which("pwsh.exe"):
-            found.append(shutil.which("pwsh.exe"))
-        return found
+        return ["powershell.exe"] + (["pwsh.exe"] if shutil.which("pwsh.exe") else [])
 
     def command(self, shell, terminal, claude, extra="", session=None):
         with mock.patch.object(restore, "windows_powershell", return_value=shell), \
@@ -168,6 +165,38 @@ class WindowsTests(unittest.TestCase):
 
     def test_native_exe_gets_tricky_arguments_in_original_folder(self):
         self.check_tricky(self.fake_exe())
+
+    def set_command_processor(self, **values):
+        """Set cmd's per-user AutoRun/DelayedExpansion for this test only."""
+        import winreg
+        key = winreg.CreateKey(winreg.HKEY_CURRENT_USER, "Software\\Microsoft\\Command Processor")
+        self.addCleanup(winreg.CloseKey, key)
+        for name, (kind, value) in values.items():
+            try:
+                old = winreg.QueryValueEx(key, name)
+                self.addCleanup(winreg.SetValueEx, key, name, 0, old[1], old[0])
+            except FileNotFoundError:
+                self.addCleanup(winreg.DeleteValue, key, name)
+            winreg.SetValueEx(key, name, 0, kind, value)
+
+    def test_cmd_shim_ignores_autorun_and_delayed_expansion(self):
+        import winreg
+        self.set_command_processor(AutoRun=(winreg.REG_EXPAND_SZ, "cd /d %TEMP%"),
+                                   DelayedExpansion=(winreg.REG_DWORD, 1))
+        # The settings are live: a plain cmd moves to %TEMP% and eats the "!".
+        plain = self.run_hidden([os.environ["ComSpec"], "/c", "cd & echo a!b"], cwd=str(self.folder))
+        self.assertNotIn("a!b", plain.stdout)
+        self.assertIn(os.path.normcase(os.environ["TEMP"]), os.path.normcase(plain.stdout))
+        self.check_tricky(self.shim)
+
+    def test_missing_folder_stops_before_claude(self):
+        session = dict(self.session, cwd=str(self.folder / "gone"))
+        for shell in self.shells():
+            with self.subTest(shell=shell):
+                argv, kw = self.command(shell, "windows-terminal", self.shim, session=session)
+                result = self.run_hidden(argv, **kw)
+                self.assertNotIn("CAPTURE:", result.stdout, result.stdout + result.stderr)
+                self.assertIn("gone", result.stderr + result.stdout)
 
     def test_rejects_literal_quotes_without_launching(self):
         for claude in (self.shim, self.bin / "claude.exe"):
@@ -268,10 +297,13 @@ class WindowsTests(unittest.TestCase):
         self.assertEqual(kw, {})
         self.assertEqual(argv[-5:-1], ["-NoLogo", "-NoProfile", "-NoExit", "-EncodedCommand"])
         script = base64.b64decode(argv[-1]).decode("utf-16-le")
-        self.assertTrue(script.startswith("Set-Location -LiteralPath " + restore.ps_literal(self.folder) + "; "))
+        self.assertTrue(script.startswith("Set-Location -LiteralPath " + restore.ps_literal(self.folder)
+                                          + " -ErrorAction Stop; "))
         assert_no_raw(self, script, [str(self.folder), self.session["id"]])
         self.assertIn("$PSNativeCommandArgumentPassing = 'Legacy'", script)
-        self.assertNotIn("ComSpec", script)
+        self.assertIn("& $env:ComSpec ", script)
+        values = ps_values(script)[0]
+        self.assertEqual(values[:3], ["/v:off", '"', '"' + str(self.shim) + '"'])
         self.assertIn(restore.native_arg(self.session["id"], batch=True), ps_values(script)[0])
 
     def test_pid_reuse_is_dead(self):
@@ -476,13 +508,13 @@ class PortableStringTests(unittest.TestCase):
                 restore.native_arg(bad)
 
     def test_prefers_powershell_7(self):
-        pwsh = "C:\\Program Files\\PowerShell\\7\\pwsh.exe"
-        with mock.patch.object(restore.shutil, "which", return_value=pwsh) as which:
-            self.assertEqual(restore.windows_powershell(), pwsh)
-        which.assert_called_once_with("pwsh.exe")
+        # By name: wt never has to quote a path, and WSL never hands it a /mnt path.
+        for found in ("C:\\Program Files\\PowerShell\\7\\pwsh.exe", "/mnt/c/Program Files/PowerShell/7/pwsh.exe"):
+            with mock.patch.object(restore.shutil, "which", return_value=found) as which:
+                self.assertEqual(restore.windows_powershell(), "pwsh.exe")
+            which.assert_called_once_with("pwsh.exe")
         with mock.patch.object(restore.shutil, "which", return_value=None):
             self.assertEqual(restore.windows_powershell(), "powershell.exe")
-        self.assertTrue(restore.ps_native_safe(pwsh))  # still printable by --dry-run
 
     def test_cmd_shim_rejects_unc_folder_and_percent_path(self):
         session = {"cwd": "C:\\proj", "title": "t", "id": "abc"}

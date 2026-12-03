@@ -702,8 +702,9 @@ def windows_args(text):
 
 
 def windows_powershell():
-    """PowerShell 7 if it is on PATH, else the Windows PowerShell 5.1 every Windows has."""
-    return shutil.which("pwsh.exe") or "powershell.exe"
+    """PowerShell 7 if it is on PATH, else the Windows PowerShell 5.1 every Windows has.
+    By name, not path: wt then needs no quoting, and WSL paths never reach it."""
+    return "pwsh.exe" if shutil.which("pwsh.exe") else "powershell.exe"
 
 
 def native_arg(arg, batch=False):
@@ -713,8 +714,8 @@ def native_arg(arg, batch=False):
     whitespace is all inside quotes on the command line unchanged, so quoting
     here keeps empty arguments and trailing backslashes intact. A .cmd/.bat
     runs under cmd, which reads & ^ | < > as syntax only outside quotes but
-    expands %VAR% everywhere: inserting %cd:~,% (an empty substring) before
-    each % keeps cmd from seeing a variable name.
+    expands %VAR% everywhere, once: inserting %cd:~,% (an empty substring)
+    before each % keeps cmd from seeing a variable name.
     """
     if any(c in arg for c in '"\r\n\x00'):
         raise ValueError("Windows arguments cannot contain double quotes or newlines")
@@ -732,8 +733,10 @@ def windows_command(s, cd=None):
     so session data is never read as PowerShell syntax. A .ps1 gets the values
     as PowerShell strings. Native commands (.exe, npm's .cmd shim) get them
     through native_arg, in a scope pinned to legacy argument passing so that
-    PowerShell 7 builds the same command line as 5.1. With cd, the script
-    changes folder itself (wt's -d expands %VARS%); Set-Location takes UNC paths.
+    PowerShell 7 builds the same command line as 5.1. A .cmd/.bat runs under
+    an explicit cmd /d /v:off, so AutoRun can't change folder and delayed
+    expansion can't eat '!'. With cd, the script changes folder itself (wt's
+    -d expands %VARS%), and stops if it can't; Set-Location takes UNC paths.
     """
     import base64
     q = ps_literal
@@ -749,10 +752,17 @@ def windows_command(s, cd=None):
             # cmd would start in C:\Windows instead, where --resume finds nothing.
             raise ValueError("a .cmd claude can't start in a UNC folder; map a drive "
                              "letter or install claude.exe")
-        script = ("& { $PSNativeCommandArgumentPassing = 'Legacy'; & " + q(command) + " "
-                  + " ".join(q(native_arg(a, batch)) for a in args) + " }")
+        values = [native_arg(a, batch) for a in args]
+        if batch:
+            # cmd /s /c " "x.cmd" args " strips the outer quotes and parses the
+            # rest once. Legacy passing leaves each piece as it is.
+            run = "$env:ComSpec " + " ".join(map(q, ["/d", "/v:off", "/s", "/c", '"', '"' + command + '"',
+                                                       *values, '"']))
+        else:
+            run = q(command) + " " + " ".join(map(q, values))
+        script = "& { $PSNativeCommandArgumentPassing = 'Legacy'; & " + run + " }"
     if cd:
-        script = "Set-Location -LiteralPath " + q(cd) + "; " + script
+        script = "Set-Location -LiteralPath " + q(cd) + " -ErrorAction Stop; " + script
     encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
     return [windows_powershell(), "-NoLogo", "-NoProfile", "-NoExit", "-EncodedCommand", encoded]
 
