@@ -134,8 +134,8 @@ class LaunchCommandTests(unittest.TestCase):
         self.assertEqual(kwargs, {})
 
     def test_native_windows_terminal_and_console_routes(self):
-        # A .ps1 bootstrap supports literal double quotes too. Native cmd shim
-        # execution and Windows argument parsing have dedicated integration tests.
+        # A .ps1 gets PowerShell strings, so literal double quotes work too. Native
+        # commands and Windows argument parsing have dedicated integration tests.
         binary = self.binary + ".ps1"
         with mock.patch.object(restore, "CLAUDE_BIN", binary), mock.patch.object(restore, "windows_args", return_value=["--model", "fake model"]), mock.patch.object(restore.shutil, "which", return_value=None), mock.patch.object(restore, "IS_WINDOWS", True):
             argv, kwargs = restore.launch_cmd(self.session, "windows-console")
@@ -152,7 +152,7 @@ class LaunchCommandTests(unittest.TestCase):
             self.assertEqual(argv[:-1], ["wt.exe", "-w", restore.WINDOW_NAME, "new-tab", "--title", "Title 'quoted'\\; & % ^ 雪", "powershell.exe", "-NoLogo", "-NoProfile", "-NoExit", "-EncodedCommand"])
             terminal_script = base64.b64decode(argv[-1], validate=True).decode("utf-16-le")
             self.assertTrue(terminal_script.startswith("Set-Location -LiteralPath "))
-            self.assertTrue(terminal_script.endswith(";" + console_script))
+            self.assertTrue(terminal_script.endswith("; " + console_script))
             self.assertIn(base64.b64encode(self.session["cwd"].encode("utf-8")).decode("ascii"), terminal_script)
             self.assertNotIn(self.session["cwd"], terminal_script)
             self.assertEqual(kwargs, {})

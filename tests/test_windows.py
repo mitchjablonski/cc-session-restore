@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -58,18 +59,28 @@ loader.exec_module(restore)
 
 @unittest.skipUnless(os.name == "nt", "native Windows integration")
 class WindowsTests(unittest.TestCase):
+    # Arguments that trip up cmd, Windows PowerShell 5.1 or argv parsing.
+    TRICKY = ["--name=two words", "", "a&b^|<>!()", "%CCSR_TEST_EXPAND%", "!CCSR_TEST_EXPAND!", "%%", "100%",
+              "C:\\a b\\", "C:\\end\\\\", "x\\", "caf\u00e9 \u65e5\u672c " + HOSTILE]
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="ccsr-windows-")
         self.addCleanup(self.temp.cleanup)
+        # The session folder: everything cmd, PowerShell or wt might expand.
         self.folder = Path(self.temp.name) / ("space & caret^ %CCSR_TEST_EXPAND% ! (x) \u00e9 \u65e5\u672c "
                                               + HOSTILE)
         self.folder.mkdir()
-        self.capture = self.folder / "capture.py"
+        # Fake commands live apart: a .cmd path can't hold % (cmd expands it),
+        # and a PATH entry can't hold ;.
+        self.bin = Path(self.temp.name) / ("bin & caret^ ! (x) \u00e9 \u65e5\u672c " + HOSTILE.replace(" ;", ""))
+        self.bin.mkdir()
+        self.capture = self.bin / "capture.py"
         self.capture.write_text(
             "import json, os, sys\n"
             "print('CAPTURE:' + json.dumps({'args': sys.argv[1:], 'cwd': os.getcwd()}))\n",
             encoding="utf-8")
-        self.shim = self.folder / "fake claude.cmd"
+        # As in npm's shim: forward arguments to a native executable with %*.
+        self.shim = self.bin / "fake claude.cmd"
         self.shim.write_text('@"' + sys.executable + '" "%~dp0capture.py" %*\r\n')
         self.session = {"cwd": str(self.folder), "title": "fake; title & ! " + HOSTILE,
                         "id": "session & ^ %CCSR_TEST_EXPAND% ! (x) space \u00e9 \u65e5\u672c " + HOSTILE}
@@ -77,10 +88,30 @@ class WindowsTests(unittest.TestCase):
         self.env.start()
         self.addCleanup(self.env.stop)
 
+    def shells(self):
+        """Windows PowerShell 5.1, and PowerShell 7 where installed (as on CI)."""
+        return ["powershell.exe"] + (["pwsh.exe"] if shutil.which("pwsh.exe") else [])
+
+    def command(self, shell, terminal, claude, extra="", session=None):
+        with mock.patch.object(restore, "windows_powershell", return_value=shell), \
+                mock.patch.object(restore, "CLAUDE_BIN", str(claude)), \
+                mock.patch.object(restore, "CLAUDE_ARGS", extra):
+            argv, kw = restore.launch_cmd(session or self.session, terminal)
+        if terminal == "windows-terminal":
+            # Run only what wt would start in the tab, hidden and from elsewhere.
+            self.assertEqual(argv[:3], ["wt.exe", "-w", restore.WINDOW_NAME])
+            argv = argv[argv.index("new-tab") + 3:]
+            self.assertEqual(argv[0], shell)
+            return argv, {"cwd": os.path.expanduser("~")}
+        self.assertEqual(kw, {"cwd": (session or self.session)["cwd"],
+                              "creationflags": subprocess.CREATE_NEW_CONSOLE, "console": True})
+        return argv, {"cwd": kw["cwd"]}
+
     def run_hidden(self, argv, **kw):
-        kw.setdefault("errors", "replace")  # cmd echoes non-ASCII folders in the OEM code page
+        # PowerShell runs with -NoExit; the "exit" on stdin closes it.
+        kw.setdefault("errors", "replace")
         return subprocess.run(argv, input="exit\r\n", text=True, capture_output=True,
-                              timeout=30, creationflags=subprocess.CREATE_NO_WINDOW, **kw)
+                              timeout=60, creationflags=subprocess.CREATE_NO_WINDOW, **kw)
 
     def captured(self, result):
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
@@ -89,31 +120,93 @@ class WindowsTests(unittest.TestCase):
         line = lines[0]
         return json.loads(line[len("CAPTURE:"):])
 
+    def assert_folder(self, cwd, folder=None):
+        folder = str(folder or self.folder)
+        self.assertTrue(os.path.normcase(cwd) == os.path.normcase(folder) or os.path.samefile(cwd, folder),
+                        (cwd, folder))
+
+    def fake_exe(self):
+        """A real .exe that prints its argv: pip's console-script launcher with
+        capture.py appended, the way pip builds Scripts\\pip.exe."""
+        try:
+            import pip._vendor.distlib as distlib
+        except ImportError:
+            self.skipTest("pip's script launcher is not installed")
+        launcher = Path(distlib.__file__).parent / ("t64.exe" if sys.maxsize > 2 ** 32 else "t32.exe")
+        if not launcher.exists():
+            self.skipTest("pip's script launcher is not installed")
+        import io
+        import zipfile
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, "w") as z:
+            z.writestr("__main__.py", self.capture.read_text(encoding="utf-8"))
+        exe = self.bin / "fake claude native.exe"
+        exe.write_bytes(launcher.read_bytes() + b'#!"' + sys.executable.encode("utf-8") + b'"\n'
+                        + archive.getvalue())
+        return exe
+
     def test_windows_argument_splitting(self):
         self.assertEqual(restore.windows_args('--model opus --name="two words" "" "C:\\a b"'),
                          ["--model", "opus", "--name=two words", "", "C:\\a b"])
 
-    def test_trailing_backslashes_in_cmd_forwarding(self):
-        extra = subprocess.list2cmdline([str(self.capture), "C:\\a b\\", "C:\\end\\\\"])
-        # As in an npm shim, forward arguments to a native executable with %*.
-        code = "import json,os,sys;print('CAPTURE:'+json.dumps({'args':sys.argv[1:],'cwd':os.getcwd()}))"
-        fake = self.folder / "fake executable.cmd"
-        fake.write_text('@"' + sys.executable + '" -c "' + code + '" %*\r\n')
-        with mock.patch.object(restore, "CLAUDE_BIN", str(fake)), \
-                mock.patch.object(restore, "CLAUDE_ARGS", extra):
-            argv, kw = restore.launch_cmd(self.session, "windows-console")
-        result = self.captured(self.run_hidden(argv, cwd=kw["cwd"]))
-        self.assertEqual(result["args"], ["--resume", self.session["id"], str(self.capture),
-                                          "C:\\a b\\", "C:\\end\\\\"])
+    def check_tricky(self, claude):
+        extra = subprocess.list2cmdline(self.TRICKY)
+        self.assertEqual(restore.windows_args(extra), self.TRICKY)
+        for shell in self.shells():
+            for terminal in ("windows-console", "windows-terminal"):
+                with self.subTest(shell=shell, terminal=terminal):
+                    argv, kw = self.command(shell, terminal, claude, extra)
+                    result = self.captured(self.run_hidden(argv, **kw))
+                    self.assertEqual(result["args"], ["--resume", self.session["id"], *self.TRICKY])
+                    self.assert_folder(result["cwd"])
 
-    def test_cmd_rejects_literal_quotes_without_launching(self):
-        lines = []
-        with mock.patch.object(restore, "CLAUDE_BIN", str(self.shim)), \
-                mock.patch.object(restore, "CLAUDE_ARGS", '--value \\\"quoted\\\"'), \
-                mock.patch.object(restore.subprocess, "Popen") as popen:
-            errors = restore.launch([self.session], terminal="windows-console", log=lines.append)
-        self.assertIn("double quotes", errors[0])
-        popen.assert_not_called()
+    def test_cmd_shim_gets_tricky_arguments_in_original_folder(self):
+        self.check_tricky(self.shim)
+
+    def test_native_exe_gets_tricky_arguments_in_original_folder(self):
+        self.check_tricky(self.fake_exe())
+
+    def set_command_processor(self, **values):
+        """Set cmd's per-user AutoRun/DelayedExpansion for this test only."""
+        import winreg
+        key = winreg.CreateKey(winreg.HKEY_CURRENT_USER, "Software\\Microsoft\\Command Processor")
+        self.addCleanup(winreg.CloseKey, key)
+        for name, (kind, value) in values.items():
+            try:
+                old = winreg.QueryValueEx(key, name)
+                self.addCleanup(winreg.SetValueEx, key, name, 0, old[1], old[0])
+            except FileNotFoundError:
+                self.addCleanup(winreg.DeleteValue, key, name)
+            winreg.SetValueEx(key, name, 0, kind, value)
+
+    def test_cmd_shim_ignores_autorun_and_delayed_expansion(self):
+        import winreg
+        self.set_command_processor(AutoRun=(winreg.REG_EXPAND_SZ, "cd /d %TEMP%"),
+                                   DelayedExpansion=(winreg.REG_DWORD, 1))
+        # The settings are live: a plain cmd moves to %TEMP% and expands !VAR!.
+        plain = self.run_hidden([os.environ["ComSpec"], "/c", "cd & echo !CCSR_TEST_EXPAND!"], cwd=str(self.folder))
+        self.assertIn("SHOULD_NOT_EXPAND", plain.stdout)
+        self.assertIn(os.path.normcase(os.environ["TEMP"]), os.path.normcase(plain.stdout))
+        self.check_tricky(self.shim)
+
+    def test_missing_folder_stops_before_claude(self):
+        session = dict(self.session, cwd=str(self.folder / "gone"))
+        for shell in self.shells():
+            with self.subTest(shell=shell):
+                argv, kw = self.command(shell, "windows-terminal", self.shim, session=session)
+                result = self.run_hidden(argv, **kw)
+                self.assertNotIn("CAPTURE:", result.stdout, result.stdout + result.stderr)
+                self.assertIn("gone", result.stderr + result.stdout)
+
+    def test_rejects_literal_quotes_without_launching(self):
+        for claude in (self.shim, self.bin / "claude.exe"):
+            lines = []
+            with self.subTest(claude=claude), mock.patch.object(restore, "CLAUDE_BIN", str(claude)), \
+                    mock.patch.object(restore, "CLAUDE_ARGS", '--value \\\"quoted\\\"'), \
+                    mock.patch.object(restore.subprocess, "Popen") as popen:
+                errors = restore.launch([self.session], terminal="windows-console", log=lines.append)
+            self.assertIn("double quotes", errors[0])
+            popen.assert_not_called()
 
     def test_console_launch_keeps_keyboard_and_screen_handles(self):
         with mock.patch.object(restore, "CLAUDE_BIN", str(self.shim)), \
@@ -134,52 +227,65 @@ class WindowsTests(unittest.TestCase):
                 mock.patch.object(restore.shutil, "which", return_value=None):
             self.assertEqual(restore.detect_terminal(), "windows-console")
 
-    def test_exact_console_command_runs_cmd_shim_in_original_folder(self):
-        with mock.patch.object(restore, "CLAUDE_BIN", str(self.shim)), \
-                mock.patch.object(restore, "CLAUDE_ARGS", '--name="two words" "" "a&b^%!()"'):
-            argv, kw = restore.launch_cmd(self.session, "windows-console")
-        self.assertTrue(kw.pop("console"))
-        self.assertEqual(kw.pop("creationflags"), subprocess.CREATE_NEW_CONSOLE)
-        result = self.captured(self.run_hidden(argv, **kw))
-        self.assertTrue(os.path.samefile(result["cwd"], self.folder))
-        self.assertEqual(result["args"], ["--resume", self.session["id"], "--name=two words", "", "a&b^%!()"])
-
     def test_path_resolves_npm_style_cmd_shim(self):
-        with mock.patch.dict(os.environ, {"PATH": str(self.folder) + os.pathsep + os.environ["PATH"]}), \
-                mock.patch.object(restore, "CLAUDE_BIN", "fake claude"), \
-                mock.patch.object(restore, "CLAUDE_ARGS", ""):
-            argv, kw = restore.launch_cmd(self.session, "windows-console")
-        result = self.captured(self.run_hidden(argv, cwd=kw["cwd"]))
-        self.assertEqual(result["args"], ["--resume", self.session["id"]])
+        with mock.patch.dict(os.environ, {"PATH": str(self.bin) + os.pathsep + os.environ["PATH"]}):
+            for shell in self.shells():
+                with self.subTest(shell=shell):
+                    argv, kw = self.command(shell, "windows-console", "fake claude")
+                    result = self.captured(self.run_hidden(argv, **kw))
+                    self.assertEqual(result["args"], ["--resume", self.session["id"]])
 
     def test_explicit_powershell_shim(self):
-        policy = self.run_hidden(["powershell.exe", "-NoProfile", "-Command", "Get-ExecutionPolicy"])
-        if any(p in policy.stdout for p in ("Restricted", "AllSigned")):
-            self.skipTest("local policy blocks unsigned .ps1 files; policy is preserved")
-        shim = self.folder / "fake claude.ps1"
+        shim = self.bin / "fake claude.ps1"
         q = restore.ps_literal
         # A BOM makes Windows PowerShell read the non-ASCII path as UTF-8.
         shim.write_text("& " + q(sys.executable) + " " + q(self.capture) + " @args\n",
                         encoding="utf-8-sig")
-        with mock.patch.object(restore, "CLAUDE_BIN", str(shim)), \
-                mock.patch.object(restore, "CLAUDE_ARGS", '"a&b^%!()"'):
-            argv, kw = restore.launch_cmd(self.session, "windows-console")
-        raw = self.run_hidden(argv, cwd=kw["cwd"])
-        if "running scripts is disabled" in raw.stderr or "is not digitally signed" in raw.stderr:
-            self.skipTest("local policy blocks unsigned .ps1 files; policy is preserved")
-        result = self.captured(raw)
-        self.assertEqual(result["args"], ["--resume", self.session["id"], "a&b^%!()"])
+        for shell in self.shells():
+            with self.subTest(shell=shell):
+                policy = self.run_hidden([shell, "-NoProfile", "-Command", "Get-ExecutionPolicy"])
+                if any(p in policy.stdout for p in ("Restricted", "AllSigned")):
+                    self.skipTest("local policy blocks unsigned .ps1 files; policy is preserved")
+                argv, kw = self.command(shell, "windows-terminal", shim, '"a&b^%!()"')
+                raw = self.run_hidden(argv, **kw)
+                if "running scripts is disabled" in raw.stderr or "is not digitally signed" in raw.stderr:
+                    self.skipTest("local policy blocks unsigned .ps1 files; policy is preserved")
+                result = self.captured(raw)
+                self.assertEqual(result["args"], ["--resume", self.session["id"], "a&b^%!()"])
+                self.assert_folder(result["cwd"])
+
+    def test_unc_folder(self):
+        drive, rest = os.path.splitdrive(str(self.folder))
+        unc = "\\\\localhost\\" + drive[0] + "$" + rest
+        if not os.path.isdir(unc):
+            self.skipTest("no administrative share to reach the temp folder by UNC path")
+        session = dict(self.session, cwd=unc)
+        exe = self.fake_exe()
+        for shell in self.shells():
+            for terminal in ("windows-console", "windows-terminal"):
+                with self.subTest(shell=shell, terminal=terminal):
+                    argv, kw = self.command(shell, terminal, exe, session=session)
+                    result = self.captured(self.run_hidden(argv, **kw))
+                    self.assertEqual(result["args"], ["--resume", self.session["id"]])
+                    self.assert_folder(result["cwd"], unc)
+        with mock.patch.object(restore, "CLAUDE_BIN", str(self.shim)), \
+                self.assertRaisesRegex(ValueError, "UNC"):
+            restore.launch_cmd(session, "windows-console")
 
     def test_dry_run_is_runnable_powershell(self):
-        lines = []
-        with mock.patch.object(restore, "CLAUDE_BIN", str(self.shim)), \
-                mock.patch.object(restore, "CLAUDE_ARGS", ""), \
-                mock.patch.object(restore.subprocess, "Popen") as popen:
-            restore.launch([self.session], dry_run=True, terminal="windows-console", log=lines.append)
-            popen.assert_not_called()
-        result = self.captured(self.run_hidden(["powershell.exe", "-NoProfile", "-Command", lines[0]]))
-        self.assertEqual(result["args"], ["--resume", self.session["id"]])
-        self.assertTrue(os.path.samefile(result["cwd"], self.folder))
+        for shell in self.shells():
+            lines = []
+            with mock.patch.object(restore, "windows_powershell", return_value=shell), \
+                    mock.patch.object(restore, "CLAUDE_BIN", str(self.shim)), \
+                    mock.patch.object(restore, "CLAUDE_ARGS", ""), \
+                    mock.patch.object(restore.subprocess, "Popen") as popen:
+                restore.launch([self.session], dry_run=True, terminal="windows-console", log=lines.append)
+                popen.assert_not_called()
+            with self.subTest(shell=shell):
+                # Pasted into Windows PowerShell, the most restrictive of the two.
+                result = self.captured(self.run_hidden(["powershell.exe", "-NoProfile", "-Command", lines[0]]))
+                self.assertEqual(result["args"], ["--resume", self.session["id"]])
+                self.assert_folder(result["cwd"])
 
     def test_windows_terminal_keeps_data_out_of_command_syntax(self):
         with mock.patch.object(restore, "CLAUDE_BIN", str(self.shim)), \
@@ -189,21 +295,16 @@ class WindowsTests(unittest.TestCase):
         self.assertIn(restore.wt(["fake; title & ! " + HOSTILE])[0], argv)
         self.assertNotIn("-d", argv)  # wt would expand %CCSR_TEST_EXPAND% in -d
         self.assertEqual(kw, {})
+        self.assertEqual(argv[-5:-1], ["-NoLogo", "-NoProfile", "-NoExit", "-EncodedCommand"])
         script = base64.b64decode(argv[-1]).decode("utf-16-le")
-        self.assertTrue(script.startswith("Set-Location -LiteralPath " + restore.ps_literal(self.folder) + ";"))
+        self.assertTrue(script.startswith("Set-Location -LiteralPath " + restore.ps_literal(self.folder)
+                                          + " -ErrorAction Stop; "))
         assert_no_raw(self, script, [str(self.folder), self.session["id"]])
-        self.assertIn("/d /v:off /s /k", script)
-        self.assertIn(self.session["id"], ps_values(script)[0])
-
-    def test_windows_terminal_bootstrap_runs_in_original_folder(self):
-        with mock.patch.object(restore, "CLAUDE_BIN", str(self.shim)), \
-                mock.patch.object(restore, "CLAUDE_ARGS", ""):
-            argv, _ = restore.launch_cmd(self.session, "windows-terminal")
-        # Run only what wt would start in the tab, hidden and from elsewhere.
-        bootstrap = argv[argv.index("powershell.exe"):]
-        result = self.captured(self.run_hidden(bootstrap, cwd=os.path.expanduser("~")))
-        self.assertTrue(os.path.samefile(result["cwd"], self.folder))
-        self.assertEqual(result["args"], ["--resume", self.session["id"]])
+        self.assertIn("$PSNativeCommandArgumentPassing = 'Legacy'", script)
+        self.assertIn("& $env:ComSpec ", script)
+        values = ps_values(script)[0]
+        self.assertEqual(values[1:4], ["/v:off", '"', '"' + str(self.shim) + '"'])
+        self.assertIn(restore.native_arg(self.session["id"], batch=True), ps_values(script)[0])
 
     def test_pid_reuse_is_dead(self):
         now_ms = time.time() * 1000
@@ -371,16 +472,64 @@ class PortableStringTests(unittest.TestCase):
 
     def test_bootstrap_has_no_raw_untrusted_text(self):
         s = self.hostile_session()
-        for claude in ("claude", "C:\\npm\\claude.ps1"):
+        for claude, arg in (("claude", '"' + s["id"] + '"'), ("C:\\npm\\claude.cmd", '"' + s["id"] + '"'),
+                            ("C:\\npm\\claude.ps1", s["id"])):
             with self.subTest(claude=claude), mock.patch.object(restore, "CLAUDE_BIN", claude), \
                     mock.patch.object(restore, "CLAUDE_ARGS", ""), \
                     mock.patch.object(restore.shutil, "which", return_value=None):
                 argv, _ = restore.launch_cmd(s, "windows-terminal")
+            self.assertEqual(argv[-6:-1], ["powershell.exe", "-NoLogo", "-NoProfile", "-NoExit",
+                                           "-EncodedCommand"])
             script = base64.b64decode(argv[-1]).decode("utf-16-le")
             assert_no_raw(self, script, [s["cwd"], s["id"]])
             values, _ = ps_values(script)
             self.assertIn(s["cwd"], values)
-            self.assertIn(s["id"], values)
+            self.assertIn(arg, values)
+            self.assertEqual("Legacy" in script, not claude.endswith(".ps1"))
+
+    def test_native_arg_survives_legacy_argument_passing(self):
+        # What Windows PowerShell 5.1 (and 7 in Legacy mode) puts on the command
+        # line, read back by the native argv parser.
+        for value in ("", "plain", "a b", "C:\\a b\\", "C:\\end\\\\", "x\\", "\\\\server\\share",
+                      "--name=two words", "a&b^|<>!()", "%PATH%", "\t", "caf\u00e9 \u65e5\u672c " + HOSTILE):
+            for batch in (False, True):
+                with self.subTest(value=value, batch=batch):
+                    arg = restore.native_arg(value, batch)
+                    if not batch or "%" not in value:
+                        self.assertEqual(argv_w(ps51_join([arg, "next"])), [value, "next"])
+                    if re.search(r"[^A-Za-z0-9#$*+./:?@_\\-]", value) or not value:
+                        self.assertTrue(arg.startswith('"') and arg.endswith('"'), arg)
+
+    def test_native_arg_keeps_cmd_from_expanding_percent(self):
+        self.assertEqual(restore.native_arg("%PATH%", batch=True), '"%%cd:~,%PATH%%cd:~,%"')
+        self.assertEqual(restore.native_arg("100%", batch=False), '"100%"')
+        for bad in ('a"b', "a\nb", "a\rb", "a\x00b"):
+            with self.assertRaisesRegex(ValueError, "double quotes or newlines"):
+                restore.native_arg(bad)
+
+    def test_prefers_powershell_7(self):
+        # By name: wt never has to quote a path, and WSL never hands it a /mnt path.
+        for found in ("C:\\Program Files\\PowerShell\\7\\pwsh.exe", "/mnt/c/Program Files/PowerShell/7/pwsh.exe"):
+            with mock.patch.object(restore.shutil, "which", return_value=found) as which:
+                self.assertEqual(restore.windows_powershell(), "pwsh.exe")
+            which.assert_called_once_with("pwsh.exe")
+        with mock.patch.object(restore.shutil, "which", return_value=None):
+            self.assertEqual(restore.windows_powershell(), "powershell.exe")
+
+    def test_cmd_shim_rejects_unc_folder_and_percent_path(self):
+        session = {"cwd": "C:\\proj", "title": "t", "id": "abc"}
+        with mock.patch.object(restore, "CLAUDE_ARGS", ""), \
+                mock.patch.object(restore.shutil, "which", return_value=None):
+            for cwd in ("\\\\server\\share\\proj", "\\\\wsl.localhost\\Ubuntu\\home\\me", "//server/share"):
+                with mock.patch.object(restore, "CLAUDE_BIN", "C:\\npm\\claude.cmd"), \
+                        self.assertRaisesRegex(ValueError, "UNC"):
+                    restore.launch_cmd(dict(session, cwd=cwd), "windows-terminal")
+                for claude in ("C:\\bin\\claude.exe", "C:\\npm\\claude.ps1"):
+                    with mock.patch.object(restore, "CLAUDE_BIN", claude):
+                        restore.launch_cmd(dict(session, cwd=cwd), "windows-terminal")  # no error
+            with mock.patch.object(restore, "CLAUDE_BIN", "C:\\100%\\claude.cmd"), \
+                    self.assertRaisesRegex(ValueError, "expand"):
+                restore.launch_cmd(session, "windows-console")
 
     def test_dry_run_lines_have_no_raw_untrusted_text(self):
         s = self.hostile_session()
