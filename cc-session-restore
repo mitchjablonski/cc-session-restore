@@ -42,6 +42,11 @@ How it knows what you had open:
     removes it on a clean exit. A file whose process started before the
     machine's last boot means "this was open when the machine went down".
   - Sessions still running are listed as "running" and can't be opened again.
+
+Tab order: tabs open in list order. Reorder in the picker (drag, Alt+Up/Down,
+or `m 5 1` in the terminal) and the order is saved to order.json in your
+config folder (~/.config/cc-session-restore, %APPDATA%\\cc-session-restore,
+or ~/Library/Application Support/cc-session-restore).
 """
 import json
 import os
@@ -80,6 +85,18 @@ SUPPORTED_TERMINALS = frozenset(LINUX_TERMINALS) | {
 IS_WINDOWS = os.name == "nt"
 IS_MAC = sys.platform == "darwin"
 IS_WSL = bool(os.environ.get("WSL_DISTRO_NAME"))
+
+
+def _settings_dir():
+    if IS_WINDOWS and os.environ.get("APPDATA"):
+        return Path(os.environ["APPDATA"]) / "cc-session-restore"
+    if IS_MAC:
+        return Path.home() / "Library" / "Application Support" / "cc-session-restore"
+    return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "cc-session-restore"
+
+
+ORDER_FILE = _settings_dir() / "order.json"  # your tab order, once you set one
+ORDER_LIMIT = 500                             # sessions remembered in it
 if IS_WINDOWS:
     # Redirected output uses the ANSI code page; don't crash on a title outside it.
     for _stream in (sys.stdout, sys.stderr):
@@ -551,6 +568,45 @@ def limit(sessions, count, keep):
     return out
 
 
+def load_order():
+    """Your saved tab order as [(id, cwd), ...], leftmost tab first."""
+    try:
+        data = json.loads(ORDER_FILE.read_text(encoding="utf-8"))
+        return [(e["id"], e["cwd"]) for e in data["order"]
+                if isinstance(e.get("id"), str) and isinstance(e.get("cwd"), str)]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return []  # none yet, or unreadable: newest first
+
+
+def save_order(sessions):
+    """Remember these sessions in this order. Remembered sessions not among
+    them (older ones beyond the list) keep their relative order after them."""
+    new = [(s["id"], s["cwd"]) for s in sessions]
+    ids = {i for i, _ in new}
+    entries = (new + [e for e in load_order() if e[0] not in ids])[:ORDER_LIMIT]
+    ORDER_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = ORDER_FILE.with_name(ORDER_FILE.name + ".tmp")
+    tmp.write_text(json.dumps({"order": [{"id": i, "cwd": c} for i, c in entries]}, indent=1),
+                   encoding="utf-8")
+    os.replace(str(tmp), str(ORDER_FILE))
+
+
+def in_saved_order(sessions, saved=None):
+    """Sessions you placed come first, in your order. A session you haven't
+    placed goes after the last placed one from its folder; the rest follow,
+    most recent first. Without a saved order nothing moves."""
+    saved = load_order() if saved is None else saved
+    pos = {i: n for n, (i, _) in enumerate(saved)}
+    last_in = {os.path.normcase(c): n for n, (_, c) in enumerate(saved)}
+
+    def key(item):
+        k, s = item
+        if s["id"] in pos:
+            return (pos[s["id"]], 0, k)
+        return (last_in.get(os.path.normcase(s["cwd"]), len(saved)), 1, k)
+    return [s for _, s in sorted(enumerate(sessions), key=key)]
+
+
 def ago(ts):
     s = time.time() - ts
     for unit, n in (("d", 86400), ("h", 3600), ("m", 60)):
@@ -878,19 +934,43 @@ def show(sessions, selected):
         print(f"  {mark:>7} {i:2}  {s['title'][:28]:<28}  {ago(s['mtime']):>9}  {pretty_path(s['cwd'])}")
 
 
+def move(sessions, frm, to):
+    """Move entry `frm` to position `to` (both 1-based) in place; False if out of range."""
+    if not (1 <= frm <= len(sessions) and 1 <= to <= len(sessions)):
+        return False
+    sessions.insert(to - 1, sessions.pop(frm - 1))
+    return True
+
+
 def pick(sessions, selected):
+    """Ticked sessions in list order (the order their tabs open). Reordering
+    with `m` changes `sessions` in place and is saved when you open them."""
+    moved = False
     while True:
         show(sessions, selected)
         try:
-            ans = input("\nEnter = open checked | numbers (e.g. 2 5) = toggle | a = all | n = none | q = quit: ").strip().lower()
+            ans = input("\nEnter = open checked | numbers (e.g. 2 5) = toggle | m 5 1 = move 5 to 1st"
+                        " | a = all | n = none | q = quit: ").strip().lower()
         except EOFError:
             return []
         print()
         if ans == "":
-            return [s for s in sessions if s["id"] in selected]
+            chosen = [s for s in sessions if s["id"] in selected]
+            if moved and chosen:
+                try:
+                    save_order(sessions)
+                except OSError as e:
+                    print(f"  couldn't save your tab order to {ORDER_FILE}: {e}", file=sys.stderr)
+            return chosen
         if ans == "q":
             return []
-        if ans == "a":
+        m = re.fullmatch(r"m\s*(\d+)[\s,]+(\d+)", ans)
+        if m:
+            if move(sessions, int(m.group(1)), int(m.group(2))):
+                moved = True
+            else:
+                print(f"  pick numbers from 1 to {len(sessions)}\n")
+        elif ans == "a":
             selected = {s["id"] for s in sessions if not s["running"]}
         elif ans == "n":
             selected = set()
@@ -928,7 +1008,7 @@ h1 { font-size:22px; margin:0 0 4px; font-weight:650; }
 #status { color:var(--muted); font-size:13px; }
 .list { background:var(--card); border:1px solid var(--line); border-radius:12px; overflow:hidden; }
 .list[hidden] { display:none; }
-.row { display:grid; grid-template-columns:28px 1fr auto; gap:12px; align-items:center;
+.row { display:grid; grid-template-columns:28px 1fr auto 14px; gap:12px; align-items:center;
        padding:12px 16px; border-top:1px solid var(--line); cursor:pointer; user-select:none; }
 .row[hidden] { display:none; }
 .row.first { border-top:0; }
@@ -949,6 +1029,10 @@ h1 { font-size:22px; margin:0 0 4px; font-weight:650; }
 .row.running .title { color:var(--muted); font-weight:500; }
 .row.running .box { border-style:dashed; }
 .info { min-width:0; }
+.grip { color:var(--box); cursor:grab; font-size:14px; line-height:1; }
+.row.dragging { opacity:.45; }
+.row.drop-before { box-shadow:inset 0 3px 0 var(--accent); }
+.row.drop-after { box-shadow:inset 0 -3px 0 var(--accent); }
 .empty { padding:40px 16px; text-align:center; color:var(--muted); background:var(--card);
          border:1px solid var(--line); border-radius:12px; margin:0; }
 .empty:empty, #alert:empty { display:none; }
@@ -989,10 +1073,13 @@ kbd { font:12px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; border:1px
   <button class="primary" id="open" disabled>Open</button>
   <button id="all">All</button><button id="none">None</button><button id="more">Show more</button>
   <span class="hint"><kbd>/</kbd> filter &middot; <kbd>&uarr;</kbd><kbd>&darr;</kbd> move &middot;
-    <kbd>Space</kbd> tick &middot; <kbd>Enter</kbd> opens ticked</span>
+    <kbd>Space</kbd> tick &middot; <kbd>Alt</kbd>+<kbd>&uarr;</kbd><kbd>&darr;</kbd> or drag reorder &middot;
+    <kbd>Enter</kbd> opens ticked</span>
 </div></footer>
 <script>
 let n = null, rows = [], checked = new Set(), known = new Set(), busy = false, active = null;
+// Tabs open in list order. Once you move a row, the whole order is saved when you open.
+let reordered = false, dragId = null;
 const $ = id => document.getElementById(id);
 // Per-run secret every /api call must send back. The server embeds it only in the
 // first (one-time link) load; keep it in sessionStorage, which is per-tab and
@@ -1030,6 +1117,21 @@ function toggle(r) {
   update();
 }
 
+// Move session `id` to sit just before `beforeId` (null = the end).
+function moveTo(id, beforeId) {
+  if (id === beforeId) return;
+  const s = rows.find(x => x.id === id);
+  rows = rows.filter(x => x.id !== id);
+  const j = beforeId == null ? rows.length : rows.findIndex(x => x.id === beforeId);
+  rows.splice(j < 0 ? rows.length : j, 0, s);
+  reordered = true;
+  build();
+  const r = rowFor(id);
+  setActive(r, true);
+  $("status").textContent = `Moved "${s.title}" to position ${rows.indexOf(s) + 1} of ${rows.length}. ` +
+                            "This order is saved when you open.";
+}
+
 function build() {
   $("list").replaceChildren(...rows.map(s => {
     const r = el("div", "row" + (s.running ? " running" : ""));
@@ -1043,7 +1145,10 @@ function build() {
     const meta = el("div", "meta");
     if (s.running) meta.append(el("span", "pill", "running"));
     meta.append(el("span", "ago", s.ago));
-    r.append(box, info, meta);
+    const grip = el("span", "grip", "\u2807"); grip.setAttribute("aria-hidden", "true");
+    grip.title = "Drag to reorder";
+    r.draggable = true;
+    r.append(box, info, meta, grip);
     return r;
   }));
   applyFilter();
@@ -1096,16 +1201,22 @@ async function load() {
   } catch (e) { return stopped(); }
   const hadFocus = isRow(document.activeElement);
   n = data.count;
-  rows = data.sessions;
+  if (reordered) {  // keep your order; new rows go after it
+    const at = new Map(rows.map((s, i) => [s.id, i]));
+    rows = [...data.sessions.filter(s => at.has(s.id)).sort((a, b) => at.get(a.id) - at.get(b.id)),
+            ...data.sessions.filter(s => !at.has(s.id))];
+  } else rows = data.sessions;
   // Keep your own ticks; only pre-check sessions we haven't shown before.
   rows.forEach(s => { if (!known.has(s.id)) { known.add(s.id); if (s.checked) checked.add(s.id); } });
   const live = rows.filter(s => s.running).length;
-  $("sub").textContent = "Ticked sessions were open when your machine went down." +
+  $("sub").textContent = "Ticked sessions were open when your machine went down. Tabs open in list order." +
     (live === 1 ? " 1 is already running, so it can't be opened again." :
      live ? ` ${live} are already running, so they can't be opened again.` : "");
   build();
   if (hadFocus && active) setActive(rowFor(active), true);
 }
+
+const ticked = () => rows.filter(s => checked.has(s.id)).map(s => s.id);  // in list order
 
 async function openIds(ids) {
   if (!ids.length || busy) return;
@@ -1113,7 +1224,7 @@ async function openIds(ids) {
   let data;
   try {
     const res = await fetch("/api/open", { method: "POST", headers: { "Content-Type": "application/json", "X-CCSR-Token": TOKEN },
-                                           body: JSON.stringify({ ids }) });
+                                           body: JSON.stringify(reordered ? { ids, order: rows.map(s => s.id) } : { ids }) });
     data = await res.json();
   } catch (e) { busy = false; return stopped(); }
   $("bar").remove();
@@ -1132,7 +1243,7 @@ async function openIds(ids) {
   h.focus();
 }
 
-$("open").addEventListener("click", () => openIds([...checked]));
+$("open").addEventListener("click", () => openIds(ticked()));
 $("all").addEventListener("click", () => {
   shown().forEach(r => { const s = session(r); if (!s.running) checked.add(s.id); });
   build();
@@ -1149,11 +1260,57 @@ $("list").addEventListener("dblclick", e => {
   if (r && !session(r).running) openIds([r.dataset.id]);
 });
 
+function clearDrop() {
+  rowEls().forEach(x => x.classList.remove("drop-before", "drop-after", "dragging"));
+}
+// Drop above or below the row under the pointer, whichever half it is in.
+function dropSpot(e) {
+  const r = e.target.closest && e.target.closest(".row");
+  if (!r || r.dataset.id === dragId) return null;
+  const box = r.getBoundingClientRect();
+  return { r, after: e.clientY > box.top + box.height / 2 };
+}
+$("list").addEventListener("dragstart", e => {
+  const r = e.target.closest(".row");
+  if (!r) return;
+  dragId = r.dataset.id;
+  r.classList.add("dragging");
+  e.dataTransfer.effectAllowed = "move";
+  e.dataTransfer.setData("application/x-ccsr-row", dragId);  // not text: a drop in Filter would type it
+});
+$("list").addEventListener("dragover", e => {
+  if (!dragId) return;
+  e.preventDefault();
+  rowEls().forEach(x => x.classList.remove("drop-before", "drop-after"));
+  const d = dropSpot(e);
+  if (d) d.r.classList.add(d.after ? "drop-after" : "drop-before");
+});
+$("list").addEventListener("drop", e => {
+  if (!dragId) return;
+  e.preventDefault();
+  const d = dropSpot(e), id = dragId;
+  dragId = null; clearDrop();
+  if (!d) return;
+  const next = d.after ? d.r.nextElementSibling : d.r;
+  moveTo(id, next ? next.dataset.id : null);
+});
+$("list").addEventListener("dragend", () => { dragId = null; clearDrop(); });
+
 function onKey(e) {
   const t = e.target, inFilter = t === $("filter"), onRow = isRow(t);
   if (e.key === "Escape" && $("filter").value) { e.preventDefault(); clearFilter(); return; }
   if (e.key === "/" && !inFilter && !e.ctrlKey && !e.metaKey && !e.altKey) {
     e.preventDefault(); $("filter").focus(); $("filter").select(); return;
+  }
+  if (onRow && e.altKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
+    e.preventDefault();
+    const vis = shown(), i = vis.indexOf(t);  // step past rows the filter hides
+    if (e.key === "ArrowUp" && i > 0) moveTo(t.dataset.id, vis[i - 1].dataset.id);
+    if (e.key === "ArrowDown" && i < vis.length - 1) {
+      const after = vis[i + 1].nextElementSibling;
+      moveTo(t.dataset.id, after ? after.dataset.id : null);
+    }
+    return;
   }
   const nav = ["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key);
   if (nav && (onRow || t === document.body || (inFilter && e.key === "ArrowDown"))) {
@@ -1169,7 +1326,7 @@ function onKey(e) {
   if (e.key === " " && onRow) { e.preventDefault(); toggle(t); return; }
   // Enter opens only from the page itself or a row, never from a button or the filter box.
   if (e.key !== "Enter" || e.repeat) return;
-  if (t === document.body || onRow) { e.preventDefault(); openIds([...checked]); }
+  if (t === document.body || onRow) { e.preventDefault(); openIds(ticked()); }
 }
 document.addEventListener("keydown", onKey);
 load();
@@ -1181,7 +1338,7 @@ load();
 def sessions_payload(count):
     all_sessions = recent_sessions()
     keep = precheck(all_sessions)
-    sessions = limit(all_sessions, count, keep)
+    sessions = in_saved_order(limit(all_sessions, count, keep))
     return {"count": count, "running": sum(s["running"] for s in sessions), "sessions": [
         {"id": s["id"], "title": s["title"], "cwd": s["cwd"], "ago": ago(s["mtime"]),
          "folder": pretty_path(s["cwd"]), "checked": s["id"] in keep, "running": s["running"]}
@@ -1310,10 +1467,18 @@ def run_gui(count, terminal, browser=True, port=0, idle_timeout=900):
                 body = json.loads(self.rfile.read(length) or b"{}")
                 ids = body.get("ids") if isinstance(body, dict) else None
                 ids = [i for i in ids if isinstance(i, str)] if isinstance(ids, list) else []
-                by_id = {s["id"]: s for s in recent_sessions() if not s["running"]}
-                chosen = [by_id[i] for i in dict.fromkeys(ids) if i in by_id]
+                order = body.get("order") if isinstance(body, dict) else None
+                every = {s["id"]: s for s in recent_sessions()}
+                chosen = [every[i] for i in dict.fromkeys(ids) if i in every and not every[i]["running"]]
+                notes = []
+                if isinstance(order, list):  # you reordered the list: remember it
+                    try:
+                        order = (i for i in order if isinstance(i, str))
+                        save_order([every[i] for i in dict.fromkeys(order) if i in every])
+                    except OSError as e:
+                        notes.append(f"couldn't save your tab order to {ORDER_FILE}: {e}")
                 errors = launch(chosen, terminal=terminal, log=lambda *_: None)
-                self.send(200, json.dumps({"opened": len(chosen) - len(errors), "errors": errors}))
+                self.send(200, json.dumps({"opened": len(chosen) - len(errors), "errors": notes + errors}))
                 state["done"] = True
             except SystemExit as e:  # die() inside launch
                 state["opening"] = False
@@ -1643,7 +1808,7 @@ def main(argv):
 
     all_sessions = recent_sessions()
     selected = precheck(all_sessions)
-    sessions = limit(all_sessions, count, selected)
+    sessions = in_saved_order(limit(all_sessions, count, selected))
     print("\ncc-session-restore - your most recent Claude Code sessions")
     print("[x] = was open when the machine went down    running = already open\n")
     if not sessions:
@@ -1653,7 +1818,7 @@ def main(argv):
         show(sessions, selected)
         return False
     if "-y" in argv or "--yes" in argv:
-        chosen = [s for s in all_sessions if s["id"] in selected]
+        chosen = in_saved_order([s for s in all_sessions if s["id"] in selected])
     else:
         chosen = pick(sessions, selected)
     if not chosen:
