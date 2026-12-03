@@ -137,6 +137,26 @@ class GuiTests(unittest.TestCase):
         success = next(r for r in results if r[0] == 200)
         self.assertEqual(json.loads(success[2]), {"opened": 1, "errors": []})
 
+    def test_open_saves_order_and_launches_in_sent_order(self):
+        sessions = [{"id": i, "cwd": "/w/" + i, "running": i == "c"} for i in "abcd"]
+        self.stack.enter_context(mock.patch.object(self.app, "recent_sessions", return_value=sessions))
+        self.start_server()
+        cookie = self.authenticate()
+        body = {"ids": ["d", "c", "a"], "order": ["d", "c", "a", "b", 7, "gone"]}
+        status, _, data = self.request("/api/open", "POST", cookie, body=json.dumps(body))
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(data), {"opened": 2, "errors": []})
+        # Running "c" isn't opened, but it keeps its place in the saved order.
+        self.assertEqual([s["id"] for s in self.launch.call_args[0][0]], ["d", "a"])
+        self.assertEqual(self.app.load_order(), [(i, "/w/" + i) for i in "dcab"])
+
+    def test_open_without_order_saves_nothing(self):
+        self.start_server()
+        cookie = self.authenticate()
+        status, _, _ = self.request("/api/open", "POST", cookie, body=json.dumps({"ids": ["fake-session"]}))
+        self.assertEqual(status, 200)
+        self.assertFalse(self.app.ORDER_FILE.exists())
+
     def test_busy_port_has_clean_cli_error(self):
         with socket.socket() as occupied:
             occupied.bind(("127.0.0.1", 0))
