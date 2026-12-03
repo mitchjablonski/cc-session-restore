@@ -35,6 +35,8 @@ def load_app():
     spec = importlib.util.spec_from_loader(loader.name, loader)
     module = importlib.util.module_from_spec(spec)
     loader.exec_module(module)
+    # Never touch your real saved tab order.
+    module.ORDER_FILE = Path(tempfile.mkdtemp(prefix="ccsr-order-")) / "order.json"
     return module
 
 

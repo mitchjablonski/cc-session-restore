@@ -76,6 +76,7 @@ Open **Claude Code sessions**, or run `cc-session-restore --gui`. A page opens i
 - Click a row (or press Space on it) to tick or untick it. **Double-click** a row to open just that one session.
 - Type in **Filter** (or press `/`) to show only sessions whose title or folder matches. Esc clears it. Hidden rows stay ticked, and the **Open** button says how many of them are hidden.
 - Up and Down move between rows, and Home and End jump to the first and last.
+- Tabs open in list order, top first. To change the order, drag a row, or press Alt+Up / Alt+Down on it. Once you've moved a row, the whole order is saved when you click **Open** and used from then on. Each new session goes after the last saved session from the same folder, and sessions from other folders go after the saved ones, newest first. Until you move a row, the list stays newest first.
 - If a session fails to open, the page says which one and why.
 
 The page is served on `127.0.0.1` only. Its link works once and is swapped for a private cookie. That first load also gives the page a second per-run secret, kept only in that browser tab, which every request must carry. Browsers share cookies across local ports, so a server on another port could receive the cookie, but without the secret it can't list or open sessions. The page can't be shown in a frame on another site. It shuts down after you open sessions, or after 15 minutes idle.
@@ -83,7 +84,7 @@ The page is served on `127.0.0.1` only. Its link works once and is swapped for a
 ### In the terminal
 
 ```bash
-cc-session-restore              # interactive picker
+cc-session-restore              # interactive picker (m 5 1 moves row 5 to the top)
 cc-session-restore list         # just print the list
 cc-session-restore doctor       # show diagnostics for a bug report
 cc-session-restore -y           # reopen all pre-checked sessions, no questions
@@ -122,7 +123,7 @@ Native Windows `--dry-run` prints a command to paste into **PowerShell**, includ
 
 ## How it works
 
-It only reads files Claude Code already keeps on your machine. Nothing is sent anywhere, and nothing is modified.
+It only reads files Claude Code already keeps on your machine. Nothing is sent anywhere, and nothing of Claude Code's is modified. The only file it writes is your saved tab order, and only once you reorder: `order.json` in `~/.config/cc-session-restore/` (`%APPDATA%\cc-session-restore\` on Windows, `~/Library/Application Support/cc-session-restore/` on macOS). It holds session IDs and their folders. Delete it to go back to newest first.
 
 - **Which sessions exist, and when you last used them:** each session's transcript, `~/.claude/projects/<project>/<session-id>.jsonl`. Its folder, title and file time tell the tool where the session ran and how recently.
 - **Which ones were open when the machine went down:** while a session runs, Claude Code keeps `~/.claude/sessions/<pid>.json`, and removes it on a clean exit. A restart leaves the file behind. If that file's process started before the machine's last boot, the session was open when it went down.

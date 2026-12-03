@@ -148,7 +148,8 @@ class LivenessTests(unittest.TestCase):
 
     @unittest.skipUnless(os.path.exists("/proc/self/stat"), "needs procfs")
     def test_resumed_session_on_procfs(self):
-        start_ticks = open("/proc/self/stat").read().rsplit(")", 1)[1].split()[19]
+        with open("/proc/self/stat") as f:
+            start_ticks = f.read().rsplit(")", 1)[1].split()[19]
         with open("/proc/stat") as f:
             boot = next(int(line.split()[1]) for line in f if line.startswith("btime "))
         before, after = (boot - DAY) * 1000, (boot + 120) * 1000
