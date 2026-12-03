@@ -142,7 +142,7 @@ class GuiTests(unittest.TestCase):
         self.stack.enter_context(mock.patch.object(self.app, "recent_sessions", return_value=sessions))
         self.start_server()
         cookie = self.authenticate()
-        body = {"ids": ["d", "c", "a"], "order": ["d", "c", "a", "b", 7, "gone"]}
+        body = {"ids": ["d", "c", "a"], "order": ["d", [1], {"x": 1}, "c", "a", "b", 7, "gone"]}
         status, _, data = self.request("/api/open", "POST", cookie, body=json.dumps(body))
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(data), {"opened": 2, "errors": []})

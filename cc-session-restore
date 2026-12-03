@@ -1276,7 +1276,7 @@ $("list").addEventListener("dragstart", e => {
   dragId = r.dataset.id;
   r.classList.add("dragging");
   e.dataTransfer.effectAllowed = "move";
-  e.dataTransfer.setData("text/plain", r.querySelector(".title").textContent);
+  e.dataTransfer.setData("application/x-ccsr-row", dragId);  // not text: a drop in Filter would type it
 });
 $("list").addEventListener("dragover", e => {
   if (!dragId) return;
@@ -1473,8 +1473,8 @@ def run_gui(count, terminal, browser=True, port=0, idle_timeout=900):
                 notes = []
                 if isinstance(order, list):  # you reordered the list: remember it
                     try:
-                        save_order([every[i] for i in dict.fromkeys(order)
-                                    if isinstance(i, str) and i in every])
+                        order = (i for i in order if isinstance(i, str))
+                        save_order([every[i] for i in dict.fromkeys(order) if i in every])
                     except OSError as e:
                         notes.append(f"couldn't save your tab order to {ORDER_FILE}: {e}")
                 errors = launch(chosen, terminal=terminal, log=lambda *_: None)
