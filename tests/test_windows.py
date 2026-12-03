@@ -246,12 +246,13 @@ class WindowsTests(unittest.TestCase):
     def test_dry_run_is_runnable_powershell(self):
         for shell in self.shells():
             lines = []
-            with self.subTest(shell=shell), mock.patch.object(restore, "windows_powershell", return_value=shell), \
+            with mock.patch.object(restore, "windows_powershell", return_value=shell), \
                     mock.patch.object(restore, "CLAUDE_BIN", str(self.shim)), \
                     mock.patch.object(restore, "CLAUDE_ARGS", ""), \
                     mock.patch.object(restore.subprocess, "Popen") as popen:
                 restore.launch([self.session], dry_run=True, terminal="windows-console", log=lines.append)
                 popen.assert_not_called()
+            with self.subTest(shell=shell):
                 # Pasted into Windows PowerShell, the most restrictive of the two.
                 result = self.captured(self.run_hidden(["powershell.exe", "-NoProfile", "-Command", lines[0]]))
                 self.assertEqual(result["args"], ["--resume", self.session["id"]])
