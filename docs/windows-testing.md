@@ -12,6 +12,8 @@ Coverage includes:
 
 - npm-style `.cmd` resolution through `PATH`, received argv and working folder;
 - the same argv reaching a `.cmd` shim (through `cmd` and its `%*`) and an `.exe`, from both the console command and the Windows Terminal tab command: spaces, `&`, `^`, `|`, `<`, `>`, `%VAR%` of a defined variable, `!`, parentheses, apostrophes, non-ASCII text, empty arguments and trailing backslashes;
+- the `.cmd` case again with a per-user `AutoRun` (`cd /d %TEMP%`) and `DelayedExpansion=1` set for the test and restored afterwards;
+- a missing session folder stopping before the fake command runs;
 - a session folder reached by UNC path (`\\localhost\C$\...`) with the `.exe`, and the up-front error for a `.cmd` shim there;
 - Windows extra-argument splitting, including quotes inside `--flag="two words"`;
 - running the printed PowerShell dry-run command from a different working folder;
@@ -31,4 +33,4 @@ Use fake Claude commands and fake session data for these checks too:
 3. Start menu: inspect the installed shortcut target, activate it and verify that the picker starts without a console flash. The automated test inspects a temporary shortcut but never creates or activates the real Start menu entry.
 4. If using an explicitly configured `.ps1` shim, verify it under the machine's existing execution policy.
 
-The tab runs `-NoProfile -NoExit -EncodedCommand`: a script in which every value is a base64 PowerShell literal, so profiles and PowerShell syntax cannot reinterpret session data. Native commands are called in a scope with `$PSNativeCommandArgumentPassing = 'Legacy'`, so PowerShell 7 builds the same command line as 5.1, with each argument already quoted. For a `.cmd`/`.bat`, each `%` gets an empty `%cd:~,%` in front so `cmd` cannot expand variables (the technique Rust's standard library uses); `cmd` itself still runs with your AutoRun hooks and delayed-expansion default, as when you type `claude`. Nothing relies on an already-running Windows Terminal server inheriting the picker's environment.
+The tab runs `-NoProfile -NoExit -EncodedCommand`: a script in which every value is a base64 PowerShell literal, so profiles and PowerShell syntax cannot reinterpret session data. Native commands are called in a scope with `$PSNativeCommandArgumentPassing = 'Legacy'`, so PowerShell 7 builds the same command line as 5.1, with each argument already quoted. A `.cmd`/`.bat` runs through an explicit `cmd /d /v:off /s /c`, so AutoRun hooks and delayed expansion cannot change folder or arguments, and each `%` gets an empty `%cd:~,%` in front so that single parse cannot expand variables (the technique Rust's standard library uses). `Set-Location` uses `-ErrorAction Stop`, so a missing session folder stops the script before Claude starts. Nothing relies on an already-running Windows Terminal server inheriting the picker's environment.
